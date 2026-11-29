@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CharacterRuntime.JS browser smoke test</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; }
+    #stage { position: relative; width: 800px; height: 600px; background: #ddeeff; }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <script type="module">
+    import * as runtime from '/dist/browser/index.js';
+    window.runtime = runtime;
+    if (new URLSearchParams(location.search).has('audio')) {
+      // Created by the page itself, outside any user gesture (test code is evaluated with user activation).
+      window.pageEngine = new runtime.WebAudioEngine();
+      window.pageEngine.ensureContext();
+      void window.pageEngine.resume(); // pending until the first gesture
+    }
+    window.ready = true;
+  </script>
+</body>
+</html>

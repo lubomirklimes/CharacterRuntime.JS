@@ -1,0 +1,60 @@
+{
+  "name": "@lubomirklimes/character-runtime",
+  "version": "0.1.0-preview.1",
+  "description": "Native TypeScript runtime for animated characters in the Microsoft Agent ACS format.",
+  "license": "MIT",
+  "author": "Lubomir Klimes",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lubomirklimes/CharacterRuntime.JS.git"
+  },
+  "homepage": "https://github.com/lubomirklimes/CharacterRuntime.JS#readme",
+  "bugs": {
+    "url": "https://github.com/lubomirklimes/CharacterRuntime.JS/issues"
+  },
+  "keywords": [
+    "acs",
+    "microsoft-agent",
+    "animated-character",
+    "character-runtime"
+  ],
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "clean": "node -e \"for (const d of ['dist','build']) require('fs').rmSync(d,{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "conformance": "tsc -p tsconfig.tools.json && node build/tools/conformance/cli.js",
+    "test:browser": "npm run build && tsc -p tsconfig.tools.json && playwright test",
+    "pack:check": "npm run build && node tools/check-package.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

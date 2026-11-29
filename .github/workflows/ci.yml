@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / Node.js ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 26]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Conformance (all scenarios and the published digest)
+        run: npm run conformance
+      - name: Build
+        run: npm run build
+      - name: Package
+        run: npm run pack:check
+      # Real-browser tests in the runner's Google Chrome. Speech that needs installed voices is skipped where the platform has none;
+      # every other test, including the scripted speech coordination and conformance in the browser, is mandatory.
+      - name: Browser tests (installed Google Chrome)
+        run: npx tsc -p tsconfig.tools.json && npx playwright test
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
