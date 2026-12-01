@@ -1,14 +1,10 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import { open } from './helpers.js';
 
 // Real-browser verification of the SDK: the same portable runtime in the browser's JavaScript engine (conformance), Canvas 2D rendering,
 // Web Audio output, pointer events, Web Speech and disposal. The page loads the built package from /dist.
 
 const PUBLISHED_DIGEST = 'a4a3d5af393b5b75080afd2358dee28be5d812adb16122c7ada3376acd0e7510';
-
-async function open(page: Page): Promise<void> {
-  await page.goto('/tests/browser/smoke.html');
-  await page.waitForFunction(() => (window as unknown as { ready?: boolean }).ready === true);
-}
 
 test('runs the shared conformance suite in the browser with the same digest as Node.js', async ({ page }) => {
   await open(page);
@@ -188,21 +184,19 @@ test('plays sound effects through Web Audio voices, concurrently, and closes the
   test.info().annotations.push({ type: 'audio', description: `AudioContext initially ${result.initial}; signal RMS ${result.playing.toFixed(3)} measured at an AnalyserNode (device output is not observable).` });
 });
 
-test('hosts agents end to end: speech request lifecycle, balloon and disposal, with browser speech counted only where voices exist', async ({ page }) => {
+test('hosts agents end to end: speech request lifecycle, balloon, mouth cleanup and disposal over a deterministic speech backend', async ({ page }) => {
   await open(page);
   const result = await page.evaluate(async () => {
     const { BrowserCharacterHost, CharacterSource, WebSpeechProvider } = (window as any).runtime;
     const text = await (await fetch('/conformance/inputs/runtime.b64')).text();
     const bytes = Uint8Array.from(atob(text.replace(/\s+/g, '')), (c) => c.charCodeAt(0));
-    const voices = await new Promise<number>((resolve) => {
-      const s = speechSynthesis;
-      if (s.getVoices().length > 0) return resolve(s.getVoices().length);
-      s.addEventListener('voiceschanged', () => resolve(s.getVoices().length), { once: true });
-      setTimeout(() => resolve(s.getVoices().length), 2000);
-    });
-    const speech = new WebSpeechProvider({ timing: 'paced' });
+    // No system voices or audio device are needed: the scripted backend has the browser's queue semantics and lists no voices.
+    const synthesis = new (window as any).ScriptedSynthesis();
+    const speech = new WebSpeechProvider({ synthesis, timing: 'paced' });
     const host = new BrowserCharacterHost(document.getElementById('stage'), { speech, audio: false });
     const agent = host.add(CharacterSource.fromBytes(bytes), { visibility: 'visible', idle: false, speechEnabled: true, balloonEnabled: true });
+    const events: any[] = [];
+    host.onEvents((batch: any[]) => events.push(...batch));
     const request = agent.speak('Hello from the browser.');
     let balloonText = '';
     for (let i = 0; i < 200 && request.status !== 'completed'; i++) {
@@ -210,18 +204,32 @@ test('hosts agents end to end: speech request lifecycle, balloon and disposal, w
       const balloon = document.querySelector('#stage [role=status]') as HTMLElement | null;
       if (balloon && balloon.style.display === 'block') balloonText = balloon.textContent ?? '';
     }
-    for (let i = 0; i < 100 && speech.statistics.ended === 0 && speech.statistics.errors === 0 && voices > 0; i++) await new Promise((r) => setTimeout(r, 50));
+    const whileSpeaking = speech.statistics;
+    synthesis.finish(); // the browser reports the end of the utterance
+    for (let i = 0; i < 60 && agent.balloon.visible; i++) await new Promise((r) => setTimeout(r, 50)); // auto-hide after 1.5 s
+    const balloonDisplay = (document.querySelector('#stage [role=status]') as HTMLElement).style.display;
     const stats = speech.statistics;
+    const mouths = events.filter((e) => e.type === 'mouth');
     host.dispose();
     speech.dispose(); // the host disposes only a provider it created
-    return { voices, status: request.status, balloonText, stats, children: document.getElementById('stage')!.children.length, available: speech.available };
+    return {
+      status: request.status, balloonText, balloonDisplay, whileSpeaking, stats, lastMouth: mouths.at(-1)?.shape, mouths: mouths.length,
+      ended: events.find((e) => e.type === 'speech-ended')?.completed, frameMouth: agent.currentFrame.mouth, children: document.getElementById('stage')!.children.length,
+      available: speech.available, handlersReleased: synthesis.spoken.every((u: any) => u.onend === null && u.onerror === null),
+    };
   });
   expect(result.status).toBe('completed');
   expect(result.balloonText).toContain('Hello');
+  expect(result.balloonDisplay).toBe('none');
+  expect(result.whileSpeaking).toMatchObject({ voices: 0, submitted: 1, started: 1, ended: 0 });
+  expect(result.stats).toMatchObject({ submitted: 1, started: 1, ended: 1, errors: 0, cancelled: 0 });
+  expect(result.ended).toBe(true);
+  expect(result.mouths).toBeGreaterThan(0);
+  expect(result.lastMouth).toBeNull();
+  expect(result.frameMouth).toBeNull();
   expect(result.children).toBe(0);
   expect(result.available).toBe(false);
-  expect(result.stats.spoken).toBe(result.voices > 0 ? 1 : 0);
-  test.info().annotations.push({ type: 'speech', description: `voices: ${result.voices}; utterances spoken ${result.stats.spoken}, started ${result.stats.started}, ended ${result.stats.ended}, errors ${result.stats.errors}, boundaries ${result.stats.boundaries}` });
+  expect(result.handlersReleased).toBe(true);
 });
 
 test('drives agents from animation frames in real time, uploads each distinct frame once and stops the loop on disposal', async ({ page }) => {

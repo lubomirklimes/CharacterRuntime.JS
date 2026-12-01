@@ -1,38 +1,9 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import { open, probeNativeSpeech } from './helpers.js';
 
-// Browser speech coordination. The deterministic tests use a scripted SpeechSynthesis that behaves like the browser's single page
-// queue (cancel() empties the whole queue and reports `interrupted` asynchronously); they always run. The last test uses the browser's
-// installed voices and runs only where the platform has some.
-
-async function open(page: Page): Promise<void> {
-  await page.goto('/tests/browser/smoke.html');
-  await page.waitForFunction(() => (window as unknown as { ready?: boolean }).ready === true);
-  await page.evaluate(() => {
-    class ScriptedSynthesis extends EventTarget {
-      spoken: SpeechSynthesisUtterance[] = [];
-      current: SpeechSynthesisUtterance | null = null;
-      pending: SpeechSynthesisUtterance[] = [];
-      cancels = 0;
-      getVoices() { return []; }
-      speak(u: SpeechSynthesisUtterance) { this.spoken.push(u); this.pending.push(u); this.next(); }
-      next() {
-        if (this.current || this.pending.length === 0) return;
-        const u = (this.current = this.pending.shift()!);
-        setTimeout(() => u.onstart?.(new Event('start') as SpeechSynthesisEvent), 0);
-      }
-      finish() { const u = this.current; this.current = null; u?.onend?.(new Event('end') as SpeechSynthesisEvent); this.next(); }
-      cancel() {
-        this.cancels++;
-        const all = [this.current, ...this.pending].filter((u): u is SpeechSynthesisUtterance => u !== null);
-        this.current = null;
-        this.pending = [];
-        setTimeout(() => all.forEach((u) => u.onerror?.({ error: 'interrupted' } as SpeechSynthesisErrorEvent)), 0);
-      }
-    }
-    (window as any).ScriptedSynthesis = ScriptedSynthesis;
-    (window as any).tick = () => new Promise((r) => setTimeout(r, 10));
-  });
-}
+// Browser speech coordination. The deterministic tests use the scripted SpeechSynthesis of ./helpers (the browser's single page queue
+// semantics); they are mandatory everywhere. The last test uses the platform's own synthesis and runs only where a probe shows that
+// it actually produces speech events.
 
 test('serializes speech of two characters and reports each outcome to its owner', async ({ page }) => {
   await open(page);
@@ -140,44 +111,77 @@ test('hosts two characters whose speech completes in the runtime independently o
   expect(r.outcomes.slice(0, 3)).toEqual([`${a}:started`, `${b}:cancelled`, `${a}:ended`]);
 });
 
-test('speaks two characters in turn with installed voices (environment-dependent)', async ({ page }) => {
+test('reports a browser speech failure to its owner and continues with the next character', async ({ page }) => {
   await open(page);
-  const voices = await page.evaluate(() => new Promise<number>((resolve) => {
-    const s = speechSynthesis;
-    if (s.getVoices().length > 0) return resolve(s.getVoices().length);
-    s.addEventListener('voiceschanged', () => resolve(s.getVoices().length), { once: true });
-    setTimeout(() => resolve(s.getVoices().length), 2000);
-  }));
-  test.skip(voices === 0, 'The browser has no installed speech voices.');
+  const r = await page.evaluate(async () => {
+    const { WebSpeechProvider } = (window as any).runtime;
+    const synthesis = new (window as any).ScriptedSynthesis(); // lists no voices, like a Linux browser without speech engines
+    const tick = (window as any).tick;
+    const provider = new WebSpeechProvider({ synthesis, timing: 'paced' });
+    const outcomes: string[] = [];
+    provider.onUtterance((o: any) => outcomes.push(`${o.agentId}:${o.outcome}${o.error ? ':' + o.error : ''}`));
+    for (const agentId of [1, 2]) {
+      const audio = provider.synthesize({ text: 'Hello', voice: null, ratePercent: 100 });
+      provider.process([{ type: 'speech-started', agentId, requestId: 1, timeMs: 0, text: 'Hello', voice: null, lipSync: 'approximate', durationMs: audio.durationMs, note: audio.note }]);
+    }
+    await tick();
+    synthesis.fail('synthesis-unavailable');
+    await tick();
+    synthesis.finish();
+    await tick();
+    const stats = provider.statistics;
+    provider.dispose();
+    return { outcomes, stats, voices: stats.voices };
+  });
+  // An empty voice list does not prevent submission; the browser's error is what reports that no speech was produced.
+  expect(r.voices).toBe(0);
+  expect(r.outcomes).toEqual(['1:started', '1:error:synthesis-unavailable', '2:started', '2:ended']);
+  expect(r.stats).toMatchObject({ submitted: 2, started: 2, ended: 1, errors: 1, cancelled: 0 });
+});
+
+test('speaks two characters in turn with the platform speech synthesis (environment-dependent)', async ({ page }) => {
+  await open(page);
+  const probe = await probeNativeSpeech(page);
+  test.info().annotations.push({ type: 'native speech probe', description: JSON.stringify(probe) });
+  console.log(`native speech probe: ${JSON.stringify(probe)}`);
+  // Installed voices do not guarantee working synthesis (headless CI machines without an audio device); the probe speaks directly
+  // through the platform API, without the SDK, and only its success makes this test applicable.
+  test.skip(probe.outcome !== 'ended', `The platform cannot synthesize speech here (${probe.voices} voices, outcome ${probe.outcome}).`);
   const r = await page.evaluate(async () => {
     const { BrowserCharacterHost, CharacterSource, WebSpeechProvider } = (window as any).runtime;
     const text = await (await fetch('/conformance/inputs/runtime.b64')).text();
     const bytes = Uint8Array.from(atob(text.replace(/\s+/g, '')), (c) => c.charCodeAt(0));
     const speech = new WebSpeechProvider({ timing: 'paced' });
-    const log: { agent: number; outcome: string; at: number }[] = [];
-    speech.onUtterance((o: any) => log.push({ agent: o.agentId, outcome: o.outcome, at: performance.now() }));
+    const log: { agent: number; outcome: string; error?: string; at: number }[] = [];
+    speech.onUtterance((o: any) => log.push({ agent: o.agentId, outcome: o.outcome, error: o.error, at: performance.now() }));
     const host = new BrowserCharacterHost(document.getElementById('stage'), { speech, audio: false });
     const source = CharacterSource.fromBytes(bytes);
     const a = host.add(source, { visibility: 'visible', idle: false, speechEnabled: true, balloonEnabled: true });
     const b = host.add(source, { visibility: 'visible', idle: false, speechEnabled: true, balloonEnabled: true, position: { x: 300, y: 0 } });
     const mouths: number[] = [];
     host.onEvents((events: any[]) => { for (const e of events) if (e.type === 'mouth' && e.shape !== null) mouths.push(e.shape); });
-    const ra = a.speak('One two three.'), rb = b.speak('Four.');
-    for (let i = 0; i < 300 && (log.filter((l) => l.outcome === 'ended' || l.outcome === 'error' || l.outcome === 'skipped').length < 2); i++) await new Promise((res) => setTimeout(res, 50));
+    // The second character's runtime speech outlasts the first one's browser utterance, so it waits in the queue and is spoken after it.
+    const ra = a.speak('One.'), rb = b.speak('Two three four five six seven eight nine ten eleven.');
+    const settled = (agent: number) => log.some((l) => l.agent === agent && l.outcome !== 'started');
+    for (let i = 0; i < 600 && !(settled(a.id) && settled(b.id)); i++) await new Promise((res) => setTimeout(res, 50));
     for (let i = 0; i < 100 && (ra.status !== 'completed' || rb.status !== 'completed'); i++) await new Promise((res) => setTimeout(res, 50));
     const stats = speech.statistics;
     host.dispose();
     speech.dispose();
     return { log, stats, statuses: [ra.status, rb.status], ids: [a.id, b.id], mouths: mouths.length };
   });
+  const lifecycle = r.log.map((l) => `${l.agent}:${l.outcome}${l.error ? ':' + l.error : ''}`).join(' ');
+  test.info().annotations.push({ type: 'speech lifecycle', description: lifecycle });
+  console.log(`speech lifecycle: ${lifecycle}`);
   expect(r.statuses).toEqual(['completed', 'completed']);
-  const [aId] = r.ids;
-  const aEnded = r.log.find((l) => l.agent === aId && l.outcome === 'ended');
-  const bStarted = r.log.find((l) => l.agent !== aId && l.outcome === 'started');
-  expect(aEnded).toBeTruthy();
-  // The second character's utterance is spoken after the first one ended (or skipped if its runtime speech ended first).
-  if (bStarted) expect(bStarted.at).toBeGreaterThanOrEqual(aEnded!.at);
+  const [aId, bId] = r.ids;
+  const aOutcomes = r.log.filter((l) => l.agent === aId).map((l) => l.outcome);
+  expect(aOutcomes, JSON.stringify(r.log)).toEqual(['started', 'ended']);
+  const aEnded = r.log.find((l) => l.agent === aId && l.outcome === 'ended')!;
+  // The second character is spoken only after the first one's utterance ended, never alongside it.
+  const bOutcomes = r.log.filter((l) => l.agent === bId);
+  expect(bOutcomes.map((l) => l.outcome), JSON.stringify(r.log)).toEqual(['started', 'ended']);
+  expect(bOutcomes[0]!.at).toBeGreaterThanOrEqual(aEnded.at);
   expect(r.stats.errors).toBe(0);
   expect(r.mouths).toBeGreaterThan(0);
-  test.info().annotations.push({ type: 'speech', description: `voices ${voices}; spoken ${r.stats.spoken}, started ${r.stats.started}, ended ${r.stats.ended}, skipped ${r.stats.skipped}, boundaries ${r.stats.boundaries}` });
 });

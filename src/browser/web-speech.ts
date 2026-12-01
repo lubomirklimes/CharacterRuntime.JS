@@ -25,14 +25,23 @@ export interface WebSpeechOptions {
 /** Counters of a {@link WebSpeechProvider}. */
 export interface WebSpeechStatistics {
   readonly voices: number;
+  /** Speeches prepared by `synthesize` (timing returned to the runtime). */
   readonly prepared: number;
-  /** Utterances handed to the browser. */
-  readonly spoken: number;
+  /**
+   * Utterances submitted to `speechSynthesis.speak()`. Submission does not mean speech was produced: the browser may report an error
+   * (for example without a usable voice or audio output), or never start it. An empty voice list does not prevent submission, because
+   * browsers may still speak with a platform default voice.
+   */
+  readonly submitted: number;
+  /** Utterances the browser reported as started (its `start` event). */
   readonly started: number;
+  /** Utterances the browser reported as finished (its `end` event). Neither event proves audible output. */
   readonly ended: number;
+  /** Speeches cancelled by the runtime (stop, interrupt, pause, removal) or by other code calling `cancel()`. */
   readonly cancelled: number;
   /** Speeches whose runtime speech was over before the browser was free to speak them. */
   readonly skipped: number;
+  /** Utterances the browser reported as failed (its `error` event other than a cancellation). */
   readonly errors: number;
   readonly boundaries: number;
   /** Speeches waiting for the browser. */
@@ -100,7 +109,7 @@ export class WebSpeechProvider implements SpeechProvider {
   private native = new Map<string, SpeechSynthesisVoice>();
   private next = 0;
   private pumpScheduled = false;
-  private counters = { prepared: 0, spoken: 0, started: 0, ended: 0, cancelled: 0, skipped: 0, errors: 0, boundaries: 0 };
+  private counters = { prepared: 0, submitted: 0, started: 0, ended: 0, cancelled: 0, skipped: 0, errors: 0, boundaries: 0 };
   private statusText: string;
   private disposed = false;
   private readonly onVoices = () => {
@@ -266,7 +275,7 @@ export class WebSpeechProvider implements SpeechProvider {
     };
     entry.utterance = utterance;
     this.active = entry;
-    this.counters.spoken++;
+    this.counters.submitted++;
     this.synthesis.speak(utterance);
   }
 
