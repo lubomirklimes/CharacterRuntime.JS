@@ -138,3 +138,24 @@ describe('speech provider failures', () => {
     expect(of(events, 'runtime-error')[0]).toMatchObject({ source: 'speech' });
   });
 });
+
+describe('session speech settings', () => {
+  it('applies a changed speaking rate to speech synthesized afterwards', () => {
+    const rates: number[] = [];
+    const provider = new TestProvider((request) => {
+      rates.push(request.ratePercent);
+      return { audio: null, durationMs: 500, words: [], visemes: [], phonemes: [], voice: request.voice };
+    });
+    const { agent, run } = setup(provider, { speechRatePercent: 120 });
+    expect(agent.speechRatePercent).toBe(120);
+    agent.speak('One');
+    run(1000);
+    agent.speechRatePercent = 60;
+    agent.speak('Two');
+    run(1000);
+    expect(rates).toEqual([120, 60]);
+    expect(() => (agent.speechRatePercent = 0)).toThrow(/speech rate/);
+    expect(() => (agent.speechRatePercent = Number.NaN)).toThrow(/speech rate/);
+    expect(agent.speechRatePercent).toBe(60);
+  });
+});

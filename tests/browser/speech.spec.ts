@@ -139,6 +139,34 @@ test('reports a browser speech failure to its owner and continues with the next 
   expect(r.stats).toMatchObject({ submitted: 2, started: 2, ended: 1, errors: 1, cancelled: 0 });
 });
 
+test('applies changed pitch and volume to utterances the browser starts afterwards', async ({ page }) => {
+  await open(page);
+  const r = await page.evaluate(async () => {
+    const { WebSpeechProvider } = (window as any).runtime;
+    const synthesis = new (window as any).ScriptedSynthesis();
+    const provider = new WebSpeechProvider({ synthesis, timing: 'paced', pitch: 1.5, volume: 0.5 });
+    const speak = (requestId: number) => {
+      const audio = provider.synthesize({ text: 'Hello', voice: null, ratePercent: 100 });
+      provider.process([{ type: 'speech-started', agentId: 1, requestId, timeMs: 0, text: 'Hello', voice: null, lipSync: 'approximate', durationMs: audio.durationMs, note: audio.note }]);
+    };
+    speak(1);
+    synthesis.finish();
+    provider.pitch = 0.5;
+    provider.volume = 0.25;
+    speak(2);
+    const errors: string[] = [];
+    for (const set of [() => (provider.pitch = 3), () => (provider.volume = -1), () => (provider.volume = Number.NaN)]) {
+      try { set(); } catch (e) { errors.push((e as Error).name); }
+    }
+    const result = { utterances: synthesis.spoken.map((u: SpeechSynthesisUtterance) => [u.pitch, u.volume]), values: [provider.pitch, provider.volume], errors };
+    provider.dispose();
+    return result;
+  });
+  expect(r.utterances).toEqual([[1.5, 0.5], [0.5, 0.25]]);
+  expect(r.values).toEqual([0.5, 0.25]);
+  expect(r.errors).toEqual(['InvalidArgumentError', 'InvalidArgumentError', 'InvalidArgumentError']);
+});
+
 test('speaks two characters in turn with the platform speech synthesis (environment-dependent)', async ({ page }) => {
   await open(page);
   const probe = await probeNativeSpeech(page);

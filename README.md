@@ -55,6 +55,21 @@ npm run pack:check    # packs the package and checks its contents
 
 `CHARACTER_RUNTIME_CORPUS=<directories>` adds an optional test over local character files.
 
+## CharacterPlayer.Web
+
+`samples/CharacterPlayer.Web/` is a reference player built on the public browser API: load ACS characters from files, drag and drop or
+a URL, play animations, states, speech and movement on a shared stage, inspect requests and events, and run, save and load request
+sequences. It is not part of the npm package and needs no server code.
+
+```
+npm run player            # development server (Vite) with the runtime sources
+npm run player:build      # static site in samples/CharacterPlayer.Web/dist (relative paths, deployable to any subdirectory)
+npm run player:preview    # serves that build at http://127.0.0.1:4174/apps/character-player/
+```
+
+`npm test` includes the player's unit tests; `npm run test:browser` builds the player and runs its browser tests against the static
+build. Characters are not bundled: open local `.acs` files, or load a URL from a server that allows cross-origin requests.
+
 ## Conformance
 
 ```
@@ -64,4 +79,4 @@ npm run conformance
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The `conformance/` submodule is a separate repository and is not covered by this license.
+MIT, see [LICENSE](LICENSE). The `conformance/` submodule is a separate repository with its own MIT license.

@@ -33,8 +33,11 @@ jobs:
         run: npm run build
       - name: Package
         run: npm run pack:check
-      # Real-browser tests in the runner's Google Chrome. Speech that needs installed voices is skipped where the platform has none;
-      # every other test, including the scripted speech coordination and conformance in the browser, is mandatory.
+      - name: CharacterPlayer.Web production build
+        run: npm run player:build
+      # Real-browser tests in the runner's Google Chrome: the SDK, and CharacterPlayer.Web from its static production build. Speech that
+      # needs installed voices is skipped where the platform cannot synthesize; every other test, including the scripted speech
+      # coordination and conformance in the browser, is mandatory.
       - name: Browser tests (installed Google Chrome)
         run: npx tsc -p tsconfig.tools.json && npx playwright test
         env:

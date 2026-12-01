@@ -1,3 +1,4 @@
+import { InvalidArgumentError } from '../acs/errors.js';
 import type { AgentEvent } from '../core/events.js';
 import type { SpeechAudio, SpeechProvider, SpeechSynthesisRequest, SpeechVoice } from '../core/speech.js';
 import { pacedSpeech, textLength, textWords, type PacingOptions } from '../core/text.js';
@@ -97,8 +98,8 @@ export class WebSpeechProvider implements SpeechProvider {
   private readonly synthesis: SpeechSynthesis | null;
   private readonly pacing: PacingOptions;
   private readonly timing: WebSpeechTiming;
-  private readonly pitch: number;
-  private readonly volume: number;
+  private pitchValue = 1;
+  private volumeValue = 1;
   private readonly prepared = new Map<string, Prepared>();
   private readonly measured = new Map<string, number[]>();
   private readonly voiceListeners = new Set<() => void>();
@@ -121,11 +122,26 @@ export class WebSpeechProvider implements SpeechProvider {
     this.synthesis = options.synthesis !== undefined ? options.synthesis : typeof speechSynthesis !== 'undefined' ? speechSynthesis : null;
     this.pacing = options.pacing ?? DEFAULT_PACING;
     this.timing = options.timing ?? 'measured';
-    this.pitch = options.pitch ?? 1;
-    this.volume = options.volume ?? 1;
+    this.pitchValue = options.pitch ?? 1;
+    this.volumeValue = options.volume ?? 1;
     this.statusText = this.synthesis ? 'Browser speech ready.' : 'This browser has no speech synthesis; speech is paced without audio.';
     this.synthesis?.addEventListener('voiceschanged', this.onVoices);
     this.refreshVoices();
+  }
+
+  /** Utterance pitch 0–2 for speech the browser starts from now on. */
+  get pitch(): number {
+    return this.pitchValue;
+  }
+  set pitch(value: number) {
+    this.pitchValue = inRange(value, 0, 2, 'pitch');
+  }
+  /** Utterance volume 0–1 for speech the browser starts from now on. */
+  get volume(): number {
+    return this.volumeValue;
+  }
+  set volume(value: number) {
+    this.volumeValue = inRange(value, 0, 1, 'volume');
   }
 
   /** True when the browser has speech synthesis and the provider is not disposed. */
@@ -342,6 +358,11 @@ export class WebSpeechProvider implements SpeechProvider {
     this.outcomeListeners.clear();
     this.prepared.clear();
   }
+}
+
+function inRange(value: number, min: number, max: number, what: string): number {
+  if (!Number.isFinite(value) || value < min || value > max) throw new InvalidArgumentError(`The ${what} must be between ${min} and ${max}.`);
+  return value;
 }
 
 function clampRate(ratePercent: number): number {

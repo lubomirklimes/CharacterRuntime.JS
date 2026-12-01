@@ -152,7 +152,7 @@ export class CharacterAgent {
   private readonly maxTextLength: number;
   private readonly movementSpeed: number;
   private readonly maxMoveMs: number;
-  private readonly speechRate: number;
+  private speechRate: number;
   private readonly hasAudioOption: boolean;
   private readonly createSpeechOutput: (() => AudioOutput) | null;
   private speechOutput: AudioOutput | null = null;
@@ -315,6 +315,13 @@ export class CharacterAgent {
   }
   set speechEnabled(value: boolean | null) {
     this.speechEnabledValue = value;
+  }
+  /** Speaking rate in percent for speech synthesized from now on (100 = the voice's normal rate). */
+  get speechRatePercent(): number {
+    return this.speechRate;
+  }
+  set speechRatePercent(value: number) {
+    this.speechRate = checkRate(value);
   }
   /** The voice Speak uses now, and why. */
   get voiceDecision(): SpeechVoiceDecision {
@@ -806,6 +813,10 @@ export class CharacterAgent {
 
 function requireString(value: unknown, what: string): asserts value is string {
   if (typeof value !== 'string') throw new InvalidArgumentError(`The ${what} must be a string.`);
+}
+function checkRate(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) throw new InvalidArgumentError('The speech rate must be a positive number.');
+  return value;
 }
 function requireFinite(x: number, y: number): void {
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw new InvalidArgumentError('Coordinates must be finite numbers.');

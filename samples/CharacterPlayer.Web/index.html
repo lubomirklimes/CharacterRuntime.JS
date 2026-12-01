@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CharacterPlayer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./src/styles.css">
+  <script type="module" src="./src/main.ts"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="toolbar" role="toolbar" aria-label="Player">
+      <span class="brand">CharacterPlayer</span>
+      <label class="btn primary" title="Open local ACS characters (2.x or 1.5); several files may be selected, the same file may be opened again">
+        Open…<input id="file-input" type="file" accept=".acs,.ACS" multiple hidden>
+      </label>
+      <button id="url-toggle" title="Load a character from a URL (the server must allow cross-origin requests)">URL…</button>
+      <button id="remove" title="Remove (unload) the selected character (Del)">Remove</button>
+      <span class="sep"></span>
+      <button id="show" title="Show the selected character (F7)">Show</button>
+      <button id="hide" title="Hide the selected character (F8)">Hide</button>
+      <label class="check" title="Show and Hide without the Showing/Hiding animation"><input id="fast" type="checkbox"> Fast</label>
+      <span class="sep"></span>
+      <button id="play" title="Queue the selected animation (F5)">Play</button>
+      <button id="interrupt" title="Play the selected animation now: the running request leaves through its exit branch and the queue is cancelled (Shift+F5)">Interrupt</button>
+      <button id="play-state" title="Queue one usable animation of the selected state, chosen when it starts (F6)">Play state</button>
+      <button id="state-now" title="Play the selected state now, interrupting the running request (Shift+F6)">State now</button>
+      <span class="sep"></span>
+      <button id="stop" title="Cancel the running request gracefully (Esc)">Stop</button>
+      <button id="stop-all" title="Cancel every request except Show and Hide gracefully (Shift+Esc)">Stop all</button>
+      <button id="pause" title="Pause or resume the selected character (Pause)">Pause</button>
+      <button id="reset" title="Cancel every request of the selected character immediately (no exit path)">Reset</button>
+      <span class="grow"></span>
+      <span id="audio-state" class="chip" title="Web Audio state of the page">Audio</span>
+      <button id="audio-enable" title="Browsers start audio only after a user interaction on the page">Enable audio</button>
+    </header>
+
+    <form id="url-bar" class="urlbar" hidden>
+      <input id="url-input" type="url" placeholder="https://example.com/characters/character.acs" required aria-label="Character URL">
+      <button type="submit" class="primary">Load</button>
+      <button type="button" id="url-cancel">Cancel</button>
+    </form>
+
+    <main class="layout">
+      <aside class="pane left" aria-label="Characters, animations and states">
+        <div class="pane-head">Characters <span class="count" id="character-count"></span></div>
+        <ul id="character-list" class="list characters" role="listbox" tabindex="0" aria-label="Loaded characters"></ul>
+        <div class="pane-head">Animations <span class="count" id="animation-count"></span></div>
+        <input id="animation-filter" class="filter" type="search" placeholder="Filter" title="Filter animations by name" aria-label="Filter animations">
+        <ul id="animation-list" class="list fill" role="listbox" tabindex="0" aria-label="Animations"></ul>
+        <div class="hint" id="animation-summary"></div>
+        <div class="pane-head">States <span class="count" id="state-count"></span></div>
+        <ul id="state-list" class="list states" role="listbox" tabindex="0" aria-label="States"></ul>
+        <div class="hint" id="state-summary"></div>
+      </aside>
+
+      <section class="center">
+        <div class="stage-bar">
+          <span id="stage-size" title="Stage size in CSS pixels; character positions use the same units. Click the stage to walk the selected character there, right-click to gesture toward a point, drag a character to place it."></span>
+          <span class="grow"></span>
+          <label class="inline">Background
+            <select id="stage-background" aria-label="Stage background">
+              <option value="light">Light</option>
+              <option value="checker">Checkerboard</option>
+              <option value="dark">Dark</option>
+              <option value="white">White</option>
+            </select>
+          </label>
+        </div>
+        <div id="stage-wrap" class="stage-wrap bg-light">
+          <div id="stage" class="stage" aria-label="Character stage"></div>
+          <div id="stage-hint" class="stage-hint">Open or drop a character file (ACS 2.x or ACS 1.5)</div>
+          <div id="drop-overlay" class="drop-overlay" hidden>Drop .acs files to load them</div>
+        </div>
+        <div id="splitter" class="splitter" title="Drag to resize" role="separator" aria-orientation="horizontal"></div>
+        <div id="bottom" class="bottom">
+          <div class="tabs" role="tablist">
+            <button role="tab" class="tab" data-tab="requests" aria-selected="true">Requests</button>
+            <button role="tab" class="tab" data-tab="sequence" aria-selected="false">Sequence</button>
+            <button role="tab" class="tab" data-tab="events" aria-selected="false">Events</button>
+          </div>
+
+          <div class="tab-panel" id="tab-requests" role="tabpanel">
+            <div class="panel-bar">
+              <label class="check" title="Show only the requests of the selected character"><input id="requests-selected-only" type="checkbox"> Selected character only</label>
+              <button id="request-cancel" title="Queued: removed; running: stops gracefully through its exit path">Cancel</button>
+              <button id="request-interrupt" title="The request's character plays its selected animation now, interrupting this running request">Interrupt</button>
+              <button id="request-wait" title="Cross-character Wait: the selected character's queue holds until this request is terminal">Selected character waits for it</button>
+              <button id="requests-clear" title="Remove finished requests from the list">Clear finished</button>
+            </div>
+            <div class="table-wrap">
+              <table class="grid" id="requests-table">
+                <thead><tr><th class="num">#</th><th>Character</th><th>Kind</th><th>Target</th><th class="num" title="Runtime time in milliseconds">Queued</th><th class="num">Started</th><th class="num">Ended</th><th>Status</th><th>Result</th><th class="wide">Detail</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="tab-sequence" role="tabpanel" hidden>
+            <form id="step-form" class="panel-bar">
+              <select id="step-character" aria-label="Character" title="Character of the new step"></select>
+              <select id="step-action" aria-label="Action" title="Request of the new step"></select>
+              <input id="step-text" class="step-text" list="step-names" aria-label="Animation, state or text" placeholder="Animation, state or text">
+              <datalist id="step-names"></datalist>
+              <input id="step-x" class="num-input" type="number" step="1" aria-label="X" title="X (stage units)" placeholder="x">
+              <input id="step-y" class="num-input" type="number" step="1" aria-label="Y" title="Y (stage units)" placeholder="y">
+              <label class="check" id="step-fast-label" title="Without the Showing/Hiding animation"><input id="step-fast" type="checkbox"> Fast</label>
+              <button type="submit" id="step-add">Add step</button>
+              <span class="sep"></span>
+              <button type="button" id="sequence-run" title="Submit every step: each character's steps queue in order, and a step of another character waits for the previous step">Run</button>
+              <button type="button" id="sequence-stop" title="Cancel every request of the run that has not finished">Stop</button>
+              <button type="button" id="sequence-replay" title="Stop the current run, if any, and run the sequence again">Replay</button>
+              <span class="sep"></span>
+              <button type="button" id="sequence-save" title="Download the sequence as a JSON file">Save…</button>
+              <button type="button" id="sequence-load" title="Load a saved sequence (JSON)">Load…</button>
+              <button type="button" id="sequence-clear" title="Remove every step">Clear</button>
+              <span id="sequence-status" class="muted"></span>
+            </form>
+            <div class="table-wrap">
+              <table class="grid" id="sequence-table">
+                <thead><tr><th class="num">#</th><th>Character</th><th>Action</th><th class="wide">Argument</th><th>Request</th><th>Status</th><th class="actions"></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="tab-events" role="tabpanel" hidden>
+            <div class="panel-bar">
+              <select id="events-character" aria-label="Character filter" title="Show the events of one character"></select>
+              <details class="dropdown" id="events-categories-menu">
+                <summary class="btn" title="Event categories to show (frames, sounds, words/mouth and balloon updates are frequent)">Categories <span id="events-categories-count"></span></summary>
+                <div id="events-categories" class="menu"></div>
+              </details>
+              <span class="grow"></span>
+              <label class="check" title="Keep the newest event in view"><input id="events-follow" type="checkbox" checked> Follow</label>
+              <label class="check" title="Stop updating this list (the characters keep running, events are still kept)"><input id="events-pause" type="checkbox"> Pause list</label>
+              <button id="events-copy" title="Copy the shown events as text">Copy</button>
+              <button id="events-export" title="Download the kept events that pass the filters as JSON Lines">Export…</button>
+              <button id="events-clear" title="Clear the event history (Ctrl+L)">Clear</button>
+            </div>
+            <div class="table-wrap" id="events-wrap">
+              <table class="grid mono" id="events-table">
+                <thead><tr><th class="num" title="Runtime time in seconds">Time</th><th>Character</th><th>Category</th><th class="wide">Event</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="pane right" aria-label="Selected character">
+        <details open>
+          <summary>Now</summary>
+          <dl class="props" id="live">
+            <dt>Request</dt><dd id="live-request"></dd>
+            <dt>Queue</dt><dd id="live-queue"></dd>
+            <dt>Frame</dt><dd id="live-frame"></dd>
+            <dt>Visibility</dt><dd id="live-visibility"></dd>
+            <dt>Position</dt><dd id="live-position"></dd>
+            <dt>Idle</dt><dd id="live-idle"></dd>
+            <dt>Speech</dt><dd id="live-speech"></dd>
+            <dt>Speech audio</dt><dd id="live-speech-audio"></dd>
+            <dt>Effects</dt><dd id="live-effects"></dd>
+            <dt>Caches</dt><dd id="live-caches"></dd>
+          </dl>
+        </details>
+
+        <details open id="speech-section">
+          <summary>Speech and voice</summary>
+          <textarea id="speech-text" rows="2" aria-label="Speech text">Hello! I am a character played by CharacterRuntime.</textarea>
+          <div class="buttons">
+            <button id="speak" title="Queue a Speak request (Ctrl+Enter)">Speak</button>
+            <button id="speak-now" title="Speak now, interrupting the running request">Speak now</button>
+            <button id="think" title="Show the text in a thought balloon (no audio)">Think</button>
+            <button id="speak-wave" title="Speak a recorded WAV file (PCM, ADPCM, G.711 or MP3) with this text in the balloon">WAV…</button>
+          </div>
+          <div class="buttons">
+            <button id="speech-cancel" title="Cancel the selected character's Speak and Think requests">Cancel speech</button>
+            <button id="balloon-dismiss" title="Hide the word balloon now">Dismiss balloon</button>
+            <label class="check" title="Word balloons for this character (session setting)"><input id="balloon-enabled" type="checkbox"> Balloon</label>
+          </div>
+          <div class="form">
+            <label for="speech-language">Language</label>
+            <select id="speech-language" title="Filter the voice list by language"></select>
+            <label for="speech-voice">Voice</label>
+            <select id="speech-voice"></select>
+            <label for="speech-mode">Speech audio</label>
+            <select id="speech-mode" title="Session setting; the character file is not changed">
+              <option value="on">On</option>
+              <option value="off">Off</option>
+              <option value="character">Character's TTS setting</option>
+            </select>
+            <label for="speech-rate">Rate</label>
+            <span class="range"><input id="speech-rate" type="range" min="50" max="200" step="5" value="100" title="Speaking rate of this character in percent"><output id="speech-rate-value">100 %</output></span>
+            <label for="speech-pitch">Pitch</label>
+            <span class="range"><input id="speech-pitch" type="range" min="0" max="2" step="0.1" value="1" title="Browser speech pitch (all characters)"><output id="speech-pitch-value">1.0</output></span>
+            <label for="speech-volume">Volume</label>
+            <span class="range"><input id="speech-volume" type="range" min="0" max="1" step="0.05" value="1" title="Browser speech volume (all characters)"><output id="speech-volume-value">100 %</output></span>
+          </div>
+          <div class="hint clamp" id="voice-decision"></div>
+          <div class="hint" id="speech-browser"></div>
+        </details>
+
+        <details open>
+          <summary>Position and scale</summary>
+          <div class="form">
+            <label for="target-x">X</label>
+            <span class="pair"><input id="target-x" class="num-input" type="number" step="1" value="0"><label for="target-y">Y</label><input id="target-y" class="num-input" type="number" step="1" value="0"></span>
+            <label for="move-speed">Speed</label>
+            <span class="pair"><input id="move-speed" class="num-input" type="number" min="0" step="50" value="400" title="Stage units per second (0: instantly)"><span class="muted">units/s</span></span>
+          </div>
+          <div class="buttons">
+            <button id="move-to" title="Queued request with the directional Moving state">Move to</button>
+            <button id="place" title="Immediate position change (not queued)">Place</button>
+            <button id="gesture-at" title="Queued request with the Gesturing state toward the point">Gesture at</button>
+            <button id="centre" title="Place the character in the centre of the stage">Centre</button>
+          </div>
+          <div class="form">
+            <label for="scale">Scale</label>
+            <span class="range"><input id="scale" type="range" min="0.25" max="4" step="0.25" value="1"><output id="scale-value">1.00×</output></span>
+          </div>
+          <div class="buttons">
+            <button class="scale-preset" data-scale="0.5">½×</button>
+            <button class="scale-preset" data-scale="1">1×</button>
+            <button class="scale-preset" data-scale="2">2×</button>
+          </div>
+        </details>
+
+        <details>
+          <summary>Session settings</summary>
+          <div class="checks">
+            <label class="check" title="Idle animations of this character"><input id="idle-enabled" type="checkbox"> Idle animations</label>
+            <label class="check" title="Frame sound effects of this character"><input id="sound-effects" type="checkbox"> Sound effects</label>
+          </div>
+          <div class="subhead">New characters</div>
+          <div class="checks">
+            <label class="check"><input id="opt-show" type="checkbox"> Show when opened</label>
+            <label class="check"><input id="opt-idle" type="checkbox"> Idle animations</label>
+            <label class="check" title="Off: each character follows its own TTS setting"><input id="opt-speech" type="checkbox"> Speech audio on</label>
+          </div>
+          <div class="form">
+            <label for="opt-idle-delay">Idle delay</label>
+            <span class="pair"><input id="opt-idle-delay" class="num-input" type="number" min="0" max="600" step="1"><span class="muted">s before and between idle animations</span></span>
+          </div>
+        </details>
+
+        <details>
+          <summary>Character information</summary>
+          <dl class="props info" id="info"></dl>
+        </details>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <span id="status" role="status">Ready.</span>
+      <span class="grow"></span>
+      <span id="runtime-status" class="muted"></span>
+    </footer>
+  </div>
+</body>
+</html>
