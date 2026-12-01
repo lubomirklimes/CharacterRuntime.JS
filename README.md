@@ -2,7 +2,7 @@
 
 A native TypeScript runtime for animated characters in the Microsoft Agent ACS format. It reads, decodes, composes and plays
 characters as specified by [CharacterRuntime.Conformance](https://github.com/lubomirklimes/CharacterRuntime.Conformance) and passes
-its shared conformance suite.
+its shared conformance suite. Source code: [github.com/lubomirklimes/CharacterRuntime.JS](https://github.com/lubomirklimes/CharacterRuntime.JS).
 
 ## Environments and formats
 
@@ -15,12 +15,12 @@ its shared conformance suite.
 
 ## Installation
 
-The package is not published. Build it and install the packed archive in another project:
+```
+npm install @lubomirklimes/character-runtime@preview
+```
 
-```
-npm ci && npm run build && npm pack
-npm install ./lubomirklimes-character-runtime-0.1.0-preview.1.tgz
-```
+Preview versions are published with the `preview` tag, stable versions with `latest`. The package is ES modules with TypeScript
+declarations and has no dependencies.
 
 ## Example
 
@@ -57,7 +57,8 @@ npm run pack:check    # packs the package and checks its contents
 
 ## CharacterPlayer.Web
 
-`samples/CharacterPlayer.Web/` is a reference player built on the public browser API: load ACS characters from files, drag and drop or
+[`samples/CharacterPlayer.Web/`](https://github.com/lubomirklimes/CharacterRuntime.JS/tree/main/samples/CharacterPlayer.Web) is a
+reference player built on the public browser API: load ACS characters from files, drag and drop or
 a URL, play animations, states, speech and movement on a shared stage, inspect requests and events, and run, save and load request
 sequences. It is not part of the npm package and needs no server code.
 
@@ -77,6 +78,13 @@ git submodule update --init
 npm run conformance
 ```
 
+## Releases
+
+Pushing a version tag such as `v0.1.0-preview.1` or `v1.0.0` runs the release workflow: the tag is the version, applied to the build
+workspace only, and after the type check, tests, conformance suite and browser tests a GitHub Release receives the npm package,
+`CharacterPlayer.Web-<version>-web.zip` (the static player) and `SHA256SUMS.txt`. The workflow **Publish npm**, started manually with
+the tag of a published release, verifies that release's package and publishes exactly that archive to npm through Trusted Publishing.
+
 ## License
 
-MIT, see [LICENSE](LICENSE). The `conformance/` submodule is a separate repository with its own MIT license.
+MIT, see [LICENSE](https://github.com/lubomirklimes/CharacterRuntime.JS/blob/main/LICENSE). The `conformance/` submodule is a separate repository with its own MIT license.

@@ -1,0 +1,170 @@
+name: GitHub Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  validate:
+    name: Validate tagged release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
+      commit: ${{ steps.metadata.outputs.commit }}
+    steps:
+      # The tag is the only version source: v<major>.<minor>.<patch>[-<prerelease>], for example v0.1.0-preview.1 or v1.0.0.
+      - name: Validate tag
+        id: metadata
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          $pattern = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ($env:REF_TYPE -ne 'tag' -or $env:RELEASE_TAG -cnotmatch $pattern) {
+            throw "'$env:RELEASE_TAG' is not a release tag (expected v<major>.<minor>.<patch>[-<prerelease>])."
+          }
+          $version = $env:RELEASE_TAG.Substring(1)
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$(($version.Contains('-')).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "commit=$env:RELEASE_COMMIT" >> $env:GITHUB_OUTPUT
+          "Release $version from $env:RELEASE_COMMIT" >> $env:GITHUB_STEP_SUMMARY
+
+  build:
+    name: Build, test and package
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # package.json and package-lock.json take the tag's version in this workspace only: no commit, no tag, no lifecycle scripts.
+      - name: Apply the release version
+        run: |
+          npm version $env:RELEASE_VERSION --no-git-tag-version --allow-same-version --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Applying the release version failed.' }
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $lock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($package.version -ne $env:RELEASE_VERSION -or $lock.version -ne $env:RELEASE_VERSION -or $lock.packages[''].version -ne $env:RELEASE_VERSION) {
+            throw "The workspace version is not $env:RELEASE_VERSION."
+          }
+      - name: Type check
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Conformance (all scenarios and the published digest)
+        run: npm run conformance
+      - name: Build
+        run: npm run build
+      - name: Package
+        run: npm run pack:check
+      - name: CharacterPlayer.Web production build
+        run: npm run player:build
+      # The runner image provides Google Chrome; this installs the system libraries Playwright needs to drive Chromium-based browsers.
+      - name: Browser dependencies
+        run: npx playwright install-deps chromium
+      # Real-browser tests of the SDK and of the CharacterPlayer.Web production build packaged below. Speech that needs installed voices is
+      # skipped where the platform cannot synthesize; every other test is mandatory.
+      - name: Browser tests (installed Google Chrome)
+        run: |
+          npx tsc -p tsconfig.tools.json
+          if ($LASTEXITCODE -ne 0) { throw 'Building the test tools failed.' }
+          npx playwright test
+          if ($LASTEXITCODE -ne 0) { throw 'Browser tests failed.' }
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
+      - name: Pack the npm package
+        run: |
+          New-Item -ItemType Directory artifacts/release | Out-Null
+          $packed = npm pack --ignore-scripts --json --pack-destination artifacts/release | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'npm pack failed.' }
+          $expected = "lubomirklimes-character-runtime-$env:RELEASE_VERSION.tgz"
+          if ($packed.Count -ne 1 -or $packed[0].name -ne '@lubomirklimes/character-runtime' -or $packed[0].version -ne $env:RELEASE_VERSION -or $packed[0].filename -ne $expected) {
+            throw "Unexpected package: $($packed.filename -join ', ')"
+          }
+      - name: Package CharacterPlayer.Web (static web site)
+        run: |
+          $out = 'samples/CharacterPlayer.Web/dist'
+          Copy-Item LICENSE $out
+          $files = Get-ChildItem $out -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') }
+          $unexpected = $files | Where-Object { $_ -cnotmatch '^(index\.html|LICENSE|assets/[A-Za-z0-9_.-]+\.(js|css))$' }
+          if ($unexpected -or 'index.html' -cnotin $files) { throw "Unexpected player files: $($files -join ', ')" }
+          Compress-Archive -Path "$out/*" -DestinationPath "artifacts/release/CharacterPlayer.Web-$env:RELEASE_VERSION-web.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: artifacts/release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish complete GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: artifacts/release
+      - name: Check the release assets and generate SHA-256 checksums
+        working-directory: artifacts/release
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $expected = "lubomirklimes-character-runtime-$env:RELEASE_VERSION.tgz", "CharacterPlayer.Web-$env:RELEASE_VERSION-web.zip"
+          $actual = Get-ChildItem -File | ForEach-Object Name
+          if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw "Unexpected release assets: $($actual -join ', ')" }
+          $sums = Get-ChildItem -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+          Set-Content SHA256SUMS.txt $sums
+      # Only this step accesses GitHub release APIs. A new release stays a draft until every asset is uploaded and verified. A draft left
+      # by a failed run is completed; a release that is already published is never changed.
+      - name: Create draft, upload and verify all assets, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:RELEASE_VERSION"
+          $assets = Get-ChildItem artifacts/release -File
+          $existing = gh release view $tag --json isDraft 2> $null | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $existing) {
+            $flags = @('--draft', '--verify-tag', '--generate-notes', '--title', "CharacterRuntime.JS $env:RELEASE_VERSION")
+            if ($env:RELEASE_PRERELEASE -eq 'true') { $flags += '--prerelease' }
+            gh release create $tag @flags
+            if ($LASTEXITCODE -ne 0) { throw 'Creating the draft release failed.' }
+          } elseif (-not $existing.isDraft) {
+            throw "The GitHub Release $tag is already published; its assets are not replaced."
+          }
+          gh release upload $tag @($assets.FullName) --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Uploading the release assets failed.' }
+          $uploaded = gh release view $tag --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { throw 'Reading the release assets failed.' }
+          if (Compare-Object ($assets.Name | Sort-Object) ($uploaded | Sort-Object)) { throw "Release assets differ: $($uploaded -join ', ')" }
+          gh release edit $tag --draft=false --prerelease=$env:RELEASE_PRERELEASE
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }

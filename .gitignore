@@ -5,7 +5,9 @@ coverage/
 test-results/
 playwright-report/
 blob-report/
+artifacts/
 *.tgz
+*.zip
 *.log
 .vscode/
 .idea/

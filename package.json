@@ -17,7 +17,10 @@
     "acs",
     "microsoft-agent",
     "animated-character",
-    "character-runtime"
+    "character-runtime",
+    "typescript",
+    "canvas",
+    "web-audio"
   ],
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -41,6 +44,9 @@
   ],
   "engines": {
     "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "clean": "node -e \"for (const d of ['dist','build']) require('fs').rmSync(d,{recursive:true,force:true})\"",

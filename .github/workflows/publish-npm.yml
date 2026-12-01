@@ -1,0 +1,114 @@
+name: Publish npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published GitHub Release tag to publish to npm (for example v0.1.0-preview.1)'
+        required: true
+        type: string
+
+permissions: {}
+
+# Serialize every publication, including dispatches on different refs. Never cancel a publication.
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish package
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # npm Trusted Publishing (OIDC) needs npm 11.5.1 or later and Node.js 22.14.0 or later. No token is configured.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the publishing environment
+        run: |
+          $npm = npm --version
+          if ($LASTEXITCODE -ne 0 -or [version]($npm -replace '-.*$', '') -lt [version]'11.5.1') { throw "npm $npm does not support Trusted Publishing." }
+          if (Test-Path artifacts/npm-publish) { throw 'The publish directory must be fresh.' }
+      # The package published is exactly the asset of the GitHub Release built and tested by the release workflow.
+      - name: Download and validate the release package
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pattern = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ($env:RELEASE_TAG -cnotmatch $pattern) { throw "'$env:RELEASE_TAG' is not a release tag (expected v<major>.<minor>.<patch>[-<prerelease>])." }
+          $tag = $env:RELEASE_TAG
+          $version = $tag.Substring(1)
+          $prerelease = $version.Contains('-')
+
+          $release = gh release view $tag --json isDraft,isPrerelease,tagName
+          if ($LASTEXITCODE -ne 0 -or -not $release) { throw "No GitHub Release exists for $tag." }
+          $release = $release | ConvertFrom-Json
+          if ($release.isDraft) { throw "The GitHub Release $tag is still a draft." }
+          if ($release.tagName -cne $tag -or $release.isPrerelease -ne $prerelease) { throw "The GitHub Release $($release.tagName) does not correspond to $tag." }
+
+          # The release assets were built from the tagged commit by a successful run of the release workflow for this tag.
+          $ref = gh api "repos/$env:GH_REPO/git/ref/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "The tag $tag does not exist." }
+          $object = ($ref | ConvertFrom-Json).object
+          if ($object.type -eq 'tag') {
+            $annotated = gh api "repos/$env:GH_REPO/git/tags/$($object.sha)"
+            if ($LASTEXITCODE -ne 0) { throw "Reading the annotated tag $tag failed." }
+            $object = ($annotated | ConvertFrom-Json).object
+          }
+          if ($object.type -ne 'commit' -or $object.sha -notmatch '^[0-9a-f]{40}$') { throw "The tag $tag does not point to a commit." }
+          $commit = $object.sha
+          $runs = gh run list --workflow release.yml --commit $commit --event push --status success --json headBranch,headSha
+          if ($LASTEXITCODE -ne 0) { throw 'Reading the release workflow runs failed.' }
+          if (-not ($runs | ConvertFrom-Json | Where-Object { $_.headBranch -ceq $tag -and $_.headSha -eq $commit })) {
+            throw "No successful release workflow run built $tag from $commit."
+          }
+
+          $dir = 'artifacts/npm-publish'
+          gh release download $tag --dir $dir --pattern '*.tgz' --pattern 'SHA256SUMS.txt'
+          if ($LASTEXITCODE -ne 0) { throw 'Downloading the release assets failed.' }
+          $file = "lubomirklimes-character-runtime-$version.tgz"
+          $actual = Get-ChildItem $dir -File -Filter *.tgz | ForEach-Object Name
+          if (@($actual).Count -ne 1 -or $actual -cne $file) { throw "Release packages do not match $version`: $($actual -join ', ')" }
+          $path = "./$dir/$file"
+
+          $sums = @{}
+          foreach ($line in Get-Content (Join-Path $dir SHA256SUMS.txt)) { $hash, $name = $line -split '\s+', 2; $sums[$name] = $hash }
+          if (-not $sums[$file] -or (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sums[$file]) { throw "Checksum mismatch: $file" }
+
+          # A version that is already on the registry fails here (a new package is E404), and npm publish would also refuse it.
+          $published = npm view "@lubomirklimes/character-runtime@$version" version --registry https://registry.npmjs.org/ 2>&1
+          if ($LASTEXITCODE -eq 0 -and "$published".Trim()) { throw "@lubomirklimes/character-runtime@$version is already published." }
+          if ($LASTEXITCODE -ne 0 -and "$published" -notmatch 'E404') { throw "Checking the registry failed: $published" }
+
+          $entries = tar -tzf $path
+          if ($LASTEXITCODE -ne 0 -or ($entries | Where-Object { -not $_.StartsWith('package/') })) { throw "$file is not an npm package archive." }
+          $manifest = (tar -xzOf $path package/package.json) -join "`n" | ConvertFrom-Json
+          if ($manifest.name -cne '@lubomirklimes/character-runtime' -or $manifest.version -cne $version) {
+            throw "$file contains $($manifest.name)@$($manifest.version), expected @lubomirklimes/character-runtime@$version."
+          }
+
+          "path=$path" >> $env:GITHUB_OUTPUT
+          "dist-tag=$(if ($prerelease) { 'preview' } else { 'latest' })" >> $env:GITHUB_OUTPUT
+          "Publishing $file ($($sums[$file])) from $tag at $commit" >> $env:GITHUB_STEP_SUMMARY
+      # All checks precede publication. Authentication is Trusted Publishing: npm exchanges this job's OIDC token for a short-lived
+      # publish credential and attaches a provenance attestation of this workflow run. Prereleases go to `preview`, never to `latest`.
+      - name: Publish the validated package
+        env:
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+          DIST_TAG: ${{ steps.package.outputs.dist-tag }}
+        run: |
+          npm publish $env:PACKAGE_PATH --access public --tag $env:DIST_TAG --ignore-scripts --registry https://registry.npmjs.org/
+          if ($LASTEXITCODE -ne 0) { throw 'npm publish failed.' }
