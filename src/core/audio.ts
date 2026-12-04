@@ -1,6 +1,7 @@
 import { CharacterRuntimeError } from '../acs/errors.js';
 import type { WaveAudio } from '../acs/wave.js';
 import type { CharacterSource } from './source.js';
+import type { EncodedAudio } from './speech.js';
 import type { TraceRecord } from './scheduler.js';
 
 /**
@@ -11,6 +12,33 @@ export interface AudioOutput {
   play(clip: WaveAudio, offsetMs: number): void;
   stop(): void;
   dispose(): void;
+}
+
+/**
+ * A speech output that can also play {@link EncodedAudio} (Runtime.md §16.5). An output without `playEncoded` cannot play encoded audio:
+ * such a speech is then silent with one `speech-audio` runtime error, and its logical timing is unchanged.
+ *
+ * Call order: the runtime calls `stop()` and then `playEncoded(audio, offsetMs, problem)` when the speech starts (and again on resume,
+ * at the offset of the logical time); it calls `stop()` at the logical end of the speech (decoded audio that is longer is cut there) and
+ * on cancel, interrupt, stop, reset, pause and disposal. It never calls `playEncoded` for a declared duration of 0 or for an offset at or
+ * after the declared duration.
+ *
+ * `playEncoded` stops what the voice plays and starts the audio `offsetMs` milliseconds into it, decoding as the platform does. It should
+ * not throw for platform conditions (a thrown error is treated as a reported problem). A problem — no decoder for the media type,
+ * malformed data, a decoder error, no device, a playback failure — is reported by calling `problem(message)`, either synchronously
+ * during the call or later from any task (for example when an asynchronous decode rejects); the voice stays silent from then on. A
+ * synchronous report belongs to the logical time of the call; a later one is queued as a `speech-audio` runtime error at the time the
+ * agent has processed when it arrives and is delivered by the next advance (`nextDueTime()` reports that time until then). Reports
+ * after the speech ended, was cancelled or interrupted, or after the agent was disposed are ignored; the agent raises at most one
+ * `speech-audio` error per speech. A report never changes logical timing.
+ */
+export interface EncodedAudioOutput extends AudioOutput {
+  playEncoded(audio: EncodedAudio, offsetMs: number, problem: (message: string) => void): void;
+}
+
+/** Whether an output implements {@link EncodedAudioOutput}. */
+export function isEncodedAudioOutput(output: AudioOutput): output is EncodedAudioOutput {
+  return typeof (output as Partial<EncodedAudioOutput>).playEncoded === 'function';
 }
 
 /** Sound budgets of one agent. */

@@ -1,0 +1,44 @@
+// TypeScript consumer (copied as consumer.ts into the temporary project; kept as .txt so that the repository's own type check does not
+// include it): types and values from every entry resolve through the exports map under NodeNext and Bundler resolution.
+import { AgentHost, CharacterSource, ManualClock, type AgentEvent, type CharacterAgent } from '@lubomirklimes/character-runtime';
+import { BrowserCharacterHost, type BrowserHostOptions } from '@lubomirklimes/character-runtime/browser';
+import {
+  CharacterScript, ScriptBindings, ScriptEvalRunner, ScriptHost, type ScriptDiagnostic, type ScriptEvalResult, type ScriptHostInstance,
+} from '@lubomirklimes/character-runtime/script';
+import {
+  CharacterPack, PackCodes, type PackDiagnostic, type PackManifest, type PackOpenResult, type PackScriptChecker, type PackValidationReport,
+} from '@lubomirklimes/character-runtime/pack';
+import { PackScripts, ScriptPackChecker, type PackScriptLoadResult } from '@lubomirklimes/character-runtime/scriptpack';
+// @ts-expect-error a module outside the exports map does not resolve
+import type { CharacterAgent as Deep } from '@lubomirklimes/character-runtime/dist/core/agent.js';
+
+export function run(acs: Uint8Array, archive: Uint8Array): string[] {
+  const clock = new ManualClock();
+  const agents: AgentHost = new AgentHost(clock);
+  const agent: CharacterAgent = agents.create(CharacterSource.fromBytes(acs, 'x.acs'), { name: 'x', idle: false });
+  const seen: AgentEvent['type'][] = [];
+  agent.on((e: AgentEvent) => seen.push(e.type));
+
+  const evaluated: ScriptEvalResult = ScriptEvalRunner.run('Version 1.0\nPublic Sub Main()\nEnd Sub\n', { seed: 1 });
+  const parsed = CharacterScript.parse('Version 1.0\nPublic Sub Main()\nEnd Sub\n');
+  const diagnostics: ScriptDiagnostic[] = parsed.tree ? CharacterScript.validate(parsed.tree) : [];
+  const scripts = new ScriptHost(agents, clock);
+  const created = scripts.createInstance(parsed.tree!, new ScriptBindings().bindCharacter('x', agent));
+  const instance: ScriptHostInstance | undefined = created.instance ?? undefined;
+
+  const opened: PackOpenResult = CharacterPack.open(archive);
+  const error: PackDiagnostic | null = opened.error;
+  const manifest: PackManifest | undefined = opened.pack?.manifest;
+  const checker: PackScriptChecker = new ScriptPackChecker();
+  const report: PackValidationReport = opened.validate('deep', checker);
+  const loaded: PackScriptLoadResult | null = opened.pack ? PackScripts.loadScript(opened.pack, 'intro') : null;
+
+  const options: BrowserHostOptions | null = null;
+  const browserHost: typeof BrowserCharacterHost = BrowserCharacterHost;
+  const deep: Deep | null = null;
+  // @ts-expect-error the result is a string union, not a number
+  const wrong: number = report.result;
+
+  return [String(evaluated.status), String(diagnostics.length), String(instance !== undefined), String(error?.code === PackCodes.integrity),
+    String(manifest?.id), String(loaded?.succeeded), String(options), String(browserHost.name), String(deep), String(wrong), ...seen];
+}

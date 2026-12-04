@@ -89,6 +89,12 @@ export interface RequestActivity {
   end(time: number, status: RequestStatus, reason: RequestEndReason): void;
   shift?(delta: number): void;
   readonly note?: string | null;
+  /**
+   * The logical time of the activity's next scheduled work once it began (an event it emits, or the time it finishes), or null when that
+   * time is not known yet (it waits for something outside this agent: another agent's request, a speech provider). A time not later than
+   * the processed time means the work became due asynchronously. Read-only (Runtime.md §4.7).
+   */
+  nextDue?(): number | null;
 }
 
 /** @internal */
@@ -110,6 +116,8 @@ export interface RequestPlan {
 export interface IdleSource {
   next(idleSince: number, now: number): { due: number; plan: RequestPlan } | null;
   activity(time: number): void;
+  /** The time at which `next` would return an idle request (the same rule, without creating one), or null. Read-only. */
+  due?(idleSince: number): number | null;
 }
 
 /** Bound of one random exit path in transitions. */
@@ -465,6 +473,14 @@ export class AnimationScheduler {
     else this.clearPresentation(time);
   }
 
+  /**
+   * Sets the idle reference of a scheduler that has processed nothing yet: its owner's creation time, from which the first idle delay of
+   * an agent that never had a request counts (Runtime.md §12).
+   */
+  startIdleReference(time: number): void {
+    if (!this.haveClock) this.idleSince = time;
+  }
+
   pause(now: number): void {
     this.update(now);
     if (!this.paused) {
@@ -778,6 +794,8 @@ export class AnimationScheduler {
         if (this.deadline > now) return true;
         if (this.releaseDue(a, now, floor)) continue;
       }
+      // Leaving the frame (branch draw, exit transition, exit-cycle) happens at its end, also when it was entered in this same pass (RT §2).
+      const leave = this.deadline;
       const current = a.frames[this.frame]!;
       let next = this.frame + 1, drew = false;
       if (this.exitPath && current.exitFrame >= 0 && current.exitFrame < a.frames.length) next = current.exitFrame;
@@ -786,7 +804,7 @@ export class AnimationScheduler {
         const sample = this.random.nextPercent();
         drew = true;
         if (!(sample >= 0 && sample < 100)) {
-          this.failActive(time, 'Invalid random sample.', RequestFailureCode.randomSample);
+          this.failActive(leave, 'Invalid random sample.', RequestFailureCode.randomSample);
           continue;
         }
         next = branchNext(current.branches, sample, this.frame, a.frames.length);
@@ -797,7 +815,7 @@ export class AnimationScheduler {
         this.exitVisited.add(next);
         if (repeated || ++this.exitSteps > EXIT_PATH_LIMIT) {
           // The native exit-cycle hang is never reproduced: the path ends here and is reported.
-          this.emit(time, 'exit-cycle', `Exit path of ${a.name} ended at frame ${this.frame + 1}.`, this.animation, this.frame);
+          this.emit(leave, 'exit-cycle', `Exit path of ${a.name} ended at frame ${this.frame + 1}.`, this.animation, this.frame);
           next = a.frames.length;
         }
       }
@@ -805,6 +823,39 @@ export class AnimationScheduler {
       this.entered = false;
     }
     return false;
+  }
+
+  /**
+   * The earliest logical time at which `update` has work it has not processed yet, or null (paused, or nothing scheduled): the end of the
+   * frame being shown (also on exit paths, returns and held animations), the end of the sound-effect clips a finished animation waits for,
+   * the activity's next work while the request holds no animation, while a held animation waits for its activity or after an animation
+   * that waits for its activity, and the due time of the next idle request. A value not later than the processed time is work that
+   * became due asynchronously. Read-only (Runtime.md §4.7).
+   */
+  nextDue(): number | null {
+    if (this.paused) return null;
+    let due: number | null = null;
+    const min = (t: number | null | undefined) => {
+      if (t != null && (due === null || t < due)) due = t;
+    };
+    if (this.active !== 0) {
+      const activity = this.activePlan?.activity;
+      const animationOver = !this.holding && !this.returning && this.animation >= 0 && this.frame >= this.animations[this.animation]!.frames.length;
+      const waitsForActivity = !!activity && this.activityBegun && !this.activityDone;
+      // A deadline at or before the processed time is pending work (a request started by a call that did not run the pump), unless the
+      // pump stopped there because the activity has not finished yet.
+      if (this.deadline > this.clock || (!this.holding && !(animationOver && waitsForActivity))) min(this.deadline);
+      if (waitsForActivity) {
+        const heldAndWaiting = !this.holding && !this.returning && !this.released && !!this.activePlan!.holdUntilActivityDone && this.animation >= 0
+          && this.frame < this.animations[this.animation]!.frames.length;
+        if (this.holding || animationOver || heldAndWaiting) min(activity!.nextDue?.() ?? null);
+      }
+    } else if (this.queue.length > 0) min(this.clock);
+    else {
+      const idle = this.idle?.due?.(this.idleSince) ?? null;
+      if (idle !== null) min(Math.max(idle, Math.max(this.idleSince, this.lastEmitted)));
+    }
+    return due;
   }
 
   /** Records emitted since the last drain. */

@@ -7,7 +7,9 @@ export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   base: './',
   resolve: {
-    alias: { '@lubomirklimes/character-runtime/browser': fileURLToPath(new URL('../../src/browser/index.ts', import.meta.url)) },
+    alias: Object.fromEntries(['browser', 'script', 'pack', 'scriptpack'].map((entry) => [
+      `@lubomirklimes/character-runtime/${entry}`, fileURLToPath(new URL(`../../src/${entry}/index.ts`, import.meta.url)),
+    ])),
   },
   server: { port: 5173, strictPort: false },
   preview: { port: 4174 },

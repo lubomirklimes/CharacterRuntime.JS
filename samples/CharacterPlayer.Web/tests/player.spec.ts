@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { buildAcs, pcm16Sound, type ImageSpec } from '../../../tests/helpers/acs-builder.js';
 import { mp3Wave } from '../../../tests/helpers/mp3.js';
+import { enc, TestPack } from '../../../tests/pack/kit.js';
 
 // CharacterPlayer.Web in a real browser, served from its production build below a subdirectory by a plain static server (no development
 // server). Characters are synthetic ACS files built by the tests; speech uses a scripted stand-in for the page's speechSynthesis
@@ -464,7 +465,7 @@ test('keeps a bounded, filterable event history with times and character names',
   await expect(table.locator('tr.cat-Frame')).toHaveCount(0);
   await page.click('#events-categories-menu summary');
   await page.check('#events-categories input[data-category=Frame]');
-  await expect(page.locator('#events-categories-count')).toHaveText('9/12');
+  await expect(page.locator('#events-categories-count')).toHaveText('11/14');
   await expect(table.locator('tr.cat-Frame')).not.toHaveCount(0);
   await page.selectOption('#events-character', 'TestBot');
   await expect(table.locator('tr td:nth-child(2)', { hasText: 'TestBot (2)' })).toHaveCount(0);
@@ -518,5 +519,574 @@ test('releases canvases, balloons, speech and audio when characters are removed 
   expect(after.contexts.length).toBeGreaterThan(0);
   expect(after.contexts.every((s: string) => s === 'closed')).toBe(true);
   expect(after.cancels).toBeGreaterThan(0);
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Package and Script tabs. Packages are built here with the SDK's test kit (tests/pack/kit.ts) from synthetic characters; scripts run in
+// the player's frame loop, where the script host is the only thing that moves the logical clock.
+
+/** A synthetic character with the animations and states the conformance examples and the test scripts use. */
+function actor(name: string): Buffer {
+  const loop = (n: string) => ({ name: n, frames: [{ ms: 100, layers: [[0, 0, 0]] as const, exit: 1, branches: [[0, 100]] as const }, { ms: 100, layers: [[1, 0, 0]] as const }] });
+  const simple = (n: string) => ({ name: n, frames: [{ ms: 100, layers: [[0, 0, 0]] as const }, { ms: 100, layers: [[1, 0, 0]] as const }] });
+  const mouths = [0, 1, 2, 3, 4, 5, 6].map((shape) => [shape, 0, 2, 24, 40] as const);
+  return Buffer.from(buildAcs({
+    name, width: 64, height: 64, transparent: 0,
+    palette: [0x000000, 0x3070c0, 0xd08030, 0x202020],
+    images: [body(1), body(2), { width: 16, height: 8, pixels: new Array(128).fill(3) }],
+    animations: [
+      { name: 'RestPose', frames: [{ ms: 100, layers: [[0, 0, 0]] }] },
+      ...['Greet', 'Wave', 'Explain', 'Congratulate', 'Listen', 'Laugh', 'Show', 'Hide', 'Idle1', 'PointLeft', 'PointRight', 'PointUp', 'PointDown'].map(simple),
+      { name: 'Speak', frames: [{ ms: 100, layers: [[0, 0, 0]], mouths }] },
+      ...['Dance', 'WalkLeft', 'WalkRight', 'WalkUp', 'WalkDown'].map(loop),
+    ],
+    states: {
+      Showing: ['Show'], Hiding: ['Hide'], Speaking: ['Speak'], IdlingLevel1: ['Idle1'], MovingLeft: ['WalkLeft'], MovingRight: ['WalkRight'],
+      MovingUp: ['WalkUp'], MovingDown: ['WalkDown'], GesturingLeft: ['PointLeft'], GesturingRight: ['PointRight'], GesturingUp: ['PointUp'],
+      GesturingDown: ['PointDown'],
+    },
+  }));
+}
+
+const PACKED_SCRIPT = `Version 1.0
+' A packed dialogue: two packed characters and a localized resource string.
+Event Said(ByVal Text As String)
+Dim A As Character
+Dim B As Character
+
+Public Sub Main()
+    Set A = LoadCharacter("ada")
+    Set B = LoadCharacter("bit")
+    A.Show
+    B.Show
+    A.Play "Greet"
+    RaiseEvent Said(LoadResString("greeting"))
+    B.Speak LoadResString("greeting")
+End Sub
+`;
+
+const FOREVER_PACKED = `Version 1.0
+Dim B As Character
+
+Public Sub Main()
+    Set B = LoadCharacter("bit")
+    B.Show
+    Do
+        B.Play "Wave"
+    Loop
+End Sub
+`;
+
+/** A package with two characters, a script in two languages, a looping script and a localized text resource. */
+function samplePackage(): Buffer {
+  const p = new TestPack(TestPack.baseManifest('en,cs'));
+  Object.assign(p.manifest, { id: 'org.example.player-test', version: '3.2.1', name: { en: 'Player test', cs: 'Test přehrávače' }, description: { en: 'Two characters talking', cs: 'Dvě postavy' } });
+  p.character('ada', actor('ada'));
+  p.character('bit', actor('bit'));
+  p.script('dialogue', PACKED_SCRIPT, { language: 'en', configure: (e) => (e['title'] = 'Dialogue') });
+  p.script('dialogue', PACKED_SCRIPT.replace('two packed characters', 'dvě postavy'), { language: 'cs', configure: (e) => (e['title'] = 'Dialog') });
+  p.script('forever', FOREVER_PACKED);
+  p.resource('greeting', 'text/plain', enc('Hello'), { language: 'en' });
+  p.resource('greeting', 'text/plain', enc('Ahoj'), { language: 'cs' });
+  return Buffer.from(p.build());
+}
+
+async function openPackage(page: Page, bytes: Buffer, name = 'sample.charpack'): Promise<void> {
+  await page.setInputFiles('#file-input', { name, mimeType: 'application/octet-stream', buffer: bytes });
+  await expect(page.locator('#tab-package')).toBeVisible();
+}
+
+async function loadActor(page: Page, name: string): Promise<void> {
+  const before = await page.locator('#character-list li[role=option]').count();
+  await page.setInputFiles('#file-input', { name: `${name}.acs`, mimeType: 'application/octet-stream', buffer: actor(name) });
+  await expect(page.locator('#character-list li[role=option]')).toHaveCount(before + 1);
+}
+
+async function scriptTab(page: Page): Promise<void> {
+  await page.click('.tab[data-tab=script]');
+  await expect(page.locator('#tab-script')).toBeVisible();
+}
+
+/** Replaces the editor text as typed input (the session follows the editor's input events). */
+async function setScript(page: Page, text: string): Promise<void> {
+  await page.fill('#script-editor', text);
+  await expect(page.locator('#script-validate')).toBeEnabled();
+}
+
+/** Selects a listed character by its exact display name. */
+async function selectListed(page: Page, name: string): Promise<void> {
+  await page.locator('#character-list li').filter({ has: page.getByText(name, { exact: true }) }).click();
+  await expect(page.locator('#character-list li[aria-selected=true] .name')).toHaveText(name);
+}
+
+const scriptTime = async (page: Page) => Number((await page.locator('#script-time').textContent())!.replace(/[^\d.]/g, ''));
+const names = (page: Page) => page.locator('#character-list .name');
+const scriptEvents = (page: Page) => page.locator('#script-events');
+
+/** Waits until the page has drawn `count` more animation frames (the player's loop runs on them). */
+const frames = (page: Page, count: number) => page.evaluate((n) => new Promise<void>((resolve) => {
+  let left = n;
+  const next = () => (--left <= 0 ? resolve() : requestAnimationFrame(next));
+  requestAnimationFrame(next);
+}), count);
+
+test('opens a package, validates it at three levels and refuses an invalid one', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await page.click('.tab[data-tab=package]');
+  await expect(page.locator('#package-empty')).toBeVisible();
+  await openPackage(page, samplePackage());
+  await expect(page.locator('#package-status')).toHaveText('Opened (structure checked)');
+  await expect(page.locator('#package-name')).toHaveText('Player test');
+  const summary = page.locator('#package-summary');
+  await expect(summary).toContainText('org.example.player-test');
+  await expect(summary).toContainText('3.2.1');
+  await expect(summary).toContainText('Two characters talking');
+  await expect(summary).toContainText('en, cs');
+  await expect(page.locator('#package-characters tbody tr')).toHaveCount(2);
+  await expect(page.locator('#package-scripts tbody tr')).toHaveCount(3);
+  await expect(page.locator('#package-resources tbody tr')).toHaveCount(2);
+  await expect(page.locator('#package-diagnostics')).toHaveText('No diagnostics.');
+  await expect(page.locator('#status')).toHaveText('Opened package org.example.player-test 3.2.1: 2 character(s), 3 script(s), 2 resource(s).');
+  for (const level of ['structure', 'content', 'deep'] as const) {
+    await page.selectOption('#package-level', level);
+    await page.click('#package-validate');
+    await expect(page.locator('#package-status')).toHaveText(`Valid (${level})`);
+  }
+  // The Resource language resolves localized texts.
+  await page.selectOption('#package-language', 'cs');
+  await expect(page.locator('#package-name')).toHaveText('Test přehrávače');
+  await expect(summary).toContainText('Dvě postavy');
+  await expect(page.locator('#package-scripts tbody')).toContainText('Dialog');
+
+  // An invalid package replaces the open one and is refused with its diagnostics; Validate is disabled.
+  const bad = TestPack.minimal();
+  bad.manifestBytes = enc('{"characterpack": ');
+  await openPackage(page, Buffer.from(bad.build()), 'bad.charpack');
+  await expect(page.locator('#package-status')).toHaveText('Refused');
+  await expect(page.locator('#package-status')).toHaveClass(/bad/);
+  await expect(page.locator('#package-diagnostics')).toContainText('manifest-syntax (error)');
+  await expect(page.locator('#package-validate')).toBeDisabled();
+  await expect(page.locator('#package-characters')).toHaveCount(0);
+  await expect(page.locator('#status')).toHaveText(/^Package bad\.charpack refused: manifest-syntax/);
+  await page.click('#package-close');
+  await expect(page.locator('#package-empty')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('loads two packed characters and runs a package script with a localized resource in the chosen Resource language', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await openPackage(page, samplePackage());
+  await page.click('button[data-load-character=ada]');
+  await page.click('button[data-load-character=bit]');
+  await expect(names(page)).toHaveText(['ada', 'bit']);
+  await expect(page.locator('#stage canvas')).toHaveCount(2);
+
+  await page.click('button[data-open-script=dialogue]');
+  await expect(page.locator('#tab-script')).toBeVisible();
+  await expect(page.locator('#script-info')).toContainText('org.example.player-test: dialogue (en)');
+  await expect(page.locator('#script-editor')).toHaveValue(PACKED_SCRIPT);
+  await expect(page.locator('#script-run')).toBeDisabled();
+  await expect(page.locator('#script-run')).toHaveAttribute('title', 'Validate the current text first');
+  await page.click('#script-validate');
+  await expect(page.locator('#script-status')).toHaveText('Valid');
+  await expect(page.locator('#script-bindings tr')).toHaveText([/LoadCharacter\s*ada\s*from the package/, /LoadCharacter\s*bit\s*from the package/, /Resource\s*greeting\s*from the package \(package default\)/]);
+  await expect(page.locator('#script-entry')).toHaveValue('Main');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 20_000 });
+  await expect(scriptEvents(page)).toContainText('Said("Hello")');
+  await expect(names(page)).toHaveText(['ada', 'bit', 'ada (script)', 'bit (script)']);
+  await expect(page.locator('#stage canvas')).toHaveCount(4);
+  expect(await page.evaluate(() => (window as any).scriptedSpeech.spoken)).toEqual(['Hello']);
+
+  // Czech: the unmodified package script follows the Resource language; the resource string too.
+  await page.click('.tab[data-tab=package]');
+  await page.selectOption('#package-language', 'cs');
+  await scriptTab(page);
+  await expect(page.locator('#script-info')).toContainText('org.example.player-test: dialogue (cs)');
+  await expect(page.locator('#script-editor')).toHaveValue(/dvě postavy/);
+  await page.click('#script-validate');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 20_000 });
+  await expect(scriptEvents(page)).toContainText('Said("Ahoj")');
+  await expect(scriptEvents(page)).not.toContainText('Said("Hello")'); // a new Run starts a fresh events list
+  // The previous instance was ended by the new Run: still two script characters only.
+  await expect(names(page)).toHaveText(['ada', 'bit', 'ada (script)', 'bit (script)']);
+  await page.click('#script-end');
+  await expect(page.locator('#script-status')).toHaveText('Ended');
+  await expect(names(page)).toHaveText(['ada', 'bit']);
+  expect(errors).toEqual([]);
+});
+
+test('runs a New ▾ template and example with host and character bindings; Run waits for the binding', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await load(page, 'TestBot');
+  await scriptTab(page);
+  await page.selectOption('#script-new', '*template');
+  await expect(page.locator('#script-editor')).toHaveValue(/HostCharacter\("Assistant"\)/);
+  await expect(page.locator('#script-run')).toBeDisabled();
+  await page.click('#script-validate');
+  // "Assistant" matches no loaded character: the binding is missing and Run stays disabled.
+  const binding = page.getByLabel('Host character Assistant');
+  await expect(binding).toHaveValue('');
+  await expect(page.locator('#script-bindings tr.missing')).toHaveCount(1);
+  await expect(page.locator('#script-run')).toBeDisabled();
+  await binding.selectOption({ label: 'TestBot' });
+  await expect(page.locator('#script-status')).toHaveText('Valid');
+  await expect(page.locator('#script-run')).toBeEnabled();
+  await expect(page.locator('#script-run')).toHaveAttribute('title', 'Run Main in a new instance (ends the current one)');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 20_000 });
+  expect(await page.evaluate(() => (window as any).scriptedSpeech.spoken)).toEqual(['Hello from CharacterScript!']);
+  await page.click('.tab[data-tab=requests]');
+  await expect(status(page, 'TestBot', /^Speak: Hello from CharacterScript/)).toHaveText('completed');
+  await scriptTab(page);
+  await page.click('#script-end');
+
+  // Example 08: two script-controlled characters, loaded as copies of the loaded characters named like the ids.
+  await loadActor(page, 'owl');
+  await loadActor(page, 'fox');
+  await scriptTab(page);
+  await page.selectOption('#script-new', '08-parallel.charscript');
+  await expect(page.locator('#script-info')).toContainText('08-parallel.charscript');
+  await page.click('#script-validate');
+  await expect(page.getByLabel('LoadCharacter owl')).toHaveValue(/\d/);
+  await expect(page.getByLabel('LoadCharacter fox')).toHaveValue(/\d/);
+  await page.click('#script-run');
+  await expect(names(page)).toHaveText(['TestBot', 'owl', 'fox', 'owl (script)', 'fox (script)']);
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 30_000 });
+  await expect(scriptEvents(page)).toContainText('script-ended');
+  expect(errors).toEqual([]);
+});
+
+test('shows diagnostics of invalid text, selects their source range and keeps shortcuts out of the editor', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await load(page, 'TestBot');
+  await scriptTab(page);
+  const text = 'Version 1.0\nPublic Sub Main()\n    x = = 1\nEnd Sub\n';
+  await setScript(page, text);
+  await expect(page.locator('#script-status')).toHaveText('Not validated');
+  await page.click('#script-validate');
+  await expect(page.locator('#script-status')).toHaveText('Invalid');
+  await expect(page.locator('#script-run')).toBeDisabled();
+  await expect(page.locator('#script-run')).toHaveAttribute('title', 'The script has errors');
+  const first = page.locator('#script-diagnostics li.severity-error').first();
+  await expect(first).toHaveText(/^3:\d+ error /);
+  await first.click();
+  await expect(page.locator('#script-editor')).toBeFocused();
+  const lineStart = text.indexOf('    x = = 1');
+  const column = Number((await first.textContent())!.split(' ')[0]!.split(':')[1]);
+  const selection = await page.locator('#script-editor').evaluate((e: HTMLTextAreaElement) => ({ start: e.selectionStart, end: e.selectionEnd }));
+  expect(selection.start).toBe(lineStart + column - 1);
+  expect(selection.end).toBeGreaterThanOrEqual(selection.start);
+  expect(selection.end).toBeLessThanOrEqual(lineStart + '    x = = 1'.length);
+  await expect(page.locator('#script-caret')).toHaveText(`3:${column}`);
+
+  // Keyboard: Enter on a diagnostic selects too; Tab reaches the editor; F5/F8 typed in the editor do not drive the selected character.
+  await page.locator('#script-editor').evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(0, 0));
+  await first.focus();
+  await page.keyboard.press('Enter');
+  expect(await page.locator('#script-editor').evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(lineStart + column - 1);
+  await expect(page.locator('#script-editor')).toHaveValue(text); // the Enter does not reach the editor
+  await expect(page.locator('#script-status')).toHaveText('Invalid');
+  await page.locator('#script-validate').focus();
+  let reached = false;
+  for (let i = 0; i < 30 && !reached; i++) {
+    await page.keyboard.press('Tab');
+    reached = await page.locator('#script-editor').evaluate((e) => e === document.activeElement);
+  }
+  expect(reached).toBe(true);
+  const requests = await page.locator('#requests-table tbody tr').count();
+  await page.keyboard.press('F8');
+  await page.keyboard.press('F5');
+  await page.keyboard.type('x');
+  await frames(page, 10);
+  await expect(now(page, 'visibility')).toHaveText('visible');
+  expect(await page.locator('#requests-table tbody tr').count()).toBe(requests);
+  await expect(page.locator('#script-status')).toHaveText('Not validated');
+  // Outside the editor the shortcut still works.
+  await page.locator('#character-list li[aria-selected=true]').click();
+  await page.keyboard.press('F8');
+  await expect(now(page, 'visibility')).toHaveText('hidden');
+  expect(errors).toEqual([]);
+});
+
+const LOOPING = `Version 1.0
+Dim A As Character
+Dim R As Character
+
+Public Sub Main()
+    Set A = HostCharacter("Ann")
+    Set R = LoadCharacter("robot")
+    R.Show
+    Do
+        A.Play "Wave"
+        A.Play "Greet"
+    Loop
+End Sub
+`;
+
+test('pauses with frozen logical time, steps, resumes, stops, ends and runs again; host characters stay protected', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await loadActor(page, 'Ann');
+  await loadActor(page, 'robot');
+  await scriptTab(page);
+  await setScript(page, LOOPING);
+  await page.click('#script-validate');
+  await expect(page.getByLabel('Host character Ann')).toHaveValue(/\d/);
+  await expect(page.locator('#script-pause')).toBeDisabled();
+  await expect(page.locator('#script-end')).toBeDisabled();
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await expect(names(page)).toHaveText(['Ann', 'robot', 'robot (script)']);
+  await expect(page.locator('#script-resume')).toBeDisabled();
+  await expect(page.locator('#script-step')).toBeDisabled();
+
+  // Pause: suspended before a statement; logical time does not move while real time passes.
+  await page.click('#script-pause');
+  await expect(page.locator('#script-status')).toHaveText(/^Paused at line \d+$/);
+  const paused = Number((await page.locator('#script-status').textContent())!.replace(/\D/g, ''));
+  expect([9, 10, 11]).toContain(paused); // Do, or one of the two Play statements
+  await expect(page.locator('#script-resume')).toBeEnabled();
+  await expect(page.locator('#script-step')).toBeEnabled();
+  await expect(page.locator('#script-pause')).toBeDisabled();
+  const frozen = await page.locator('#script-time').textContent();
+  await frames(page, 45); // about 0.75 s: several refreshes of the live view
+  await expect(page.locator('#script-time')).toHaveText(frozen!);
+  await expect(page.locator('#script-status')).toHaveText(`Paused at line ${paused}`);
+
+  // Step runs one statement and pauses again on the next line.
+  await page.click('#script-step');
+  await expect(page.locator('#script-status')).toHaveText(/^Paused at line \d+$/);
+  await expect(page.locator('#script-status')).not.toHaveText(`Paused at line ${paused}`);
+  await page.click('#script-resume');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  const resumed = await scriptTime(page);
+  await expect.poll(() => scriptTime(page)).toBeGreaterThan(resumed);
+
+  // While the script runs: a manual Play on the host-bound character is a request like any other; Remove is refused with the reason.
+  await selectCharacter(page, 'Ann');
+  await pick(page, 'animation', 'Laugh');
+  await page.click('#play');
+  await expect(page.locator('#status')).toContainText('Ann.play("Laugh") → #');
+  await page.click('.tab[data-tab=requests]');
+  await expect(status(page, 'Ann', 'Laugh')).toHaveText(/queued|running|completed/);
+  await expect(requestRow(page, 'robot (script)', 'Show')).not.toHaveCount(0); // script requests are listed with their character
+  await page.click('#remove');
+  await expect(page.locator('#status')).toHaveText('Ann cannot be removed: bound to the script as host character "Ann" — End the script first.');
+  await expect(page.locator('#status')).toHaveClass(/error/);
+  await selectListed(page, 'robot (script)');
+  await page.click('#remove');
+  await expect(page.locator('#status')).toHaveText('robot (script) cannot be removed: owned by the running script — use End in the Script tab.');
+  await expect(names(page)).toHaveText(['Ann', 'robot', 'robot (script)']);
+
+  // Stop cancels the executions; the instance and its script character stay until End.
+  await scriptTab(page);
+  await page.click('#script-stop');
+  await expect(page.locator('#script-status')).toHaveText('Cancelled');
+  await expect(names(page)).toHaveText(['Ann', 'robot', 'robot (script)']);
+  await expect(page.locator('#script-info')).toContainText('Main: Cancelled');
+  await expect(page.locator('#script-end')).toBeEnabled();
+  await expect(page.locator('#script-stop')).toBeDisabled();
+  await page.click('#script-end');
+  await expect(page.locator('#script-status')).toHaveText('Ended');
+  await expect(names(page)).toHaveText(['Ann', 'robot']);
+  await expect(page.locator('#script-end')).toBeDisabled();
+
+  // Run again, twice: each Run ends the previous instance; one script character at a time.
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await expect(names(page)).toHaveText(['Ann', 'robot', 'robot (script)']);
+  await expect(scriptEvents(page).locator('.row.type-script-started')).toHaveCount(1);
+  await page.click('#script-end');
+  await expect(names(page)).toHaveText(['Ann', 'robot']);
+  // Once the instance is gone the host character can be removed.
+  await selectCharacter(page, 'Ann');
+  await page.click('#remove');
+  await expect(names(page)).toHaveText(['robot']);
+  expect(errors).toEqual([]);
+});
+
+test('closing the package ends its running script and keeps a manually loaded package character', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await openPackage(page, samplePackage());
+  await page.click('button[data-load-character=ada]');
+  await expect(names(page)).toHaveText(['ada']);
+  await page.click('button[data-open-script=forever]');
+  await page.click('#script-validate');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await expect(names(page)).toHaveText(['ada', 'bit (script)']);
+  await page.click('.tab[data-tab=package]');
+  await page.click('#package-close');
+  await expect(page.locator('#package-empty')).toBeVisible();
+  await expect(names(page)).toHaveText(['ada']);
+  await expect(page.locator('#stage canvas')).toHaveCount(1);
+  await scriptTab(page);
+  await expect(page.locator('#script-status')).toHaveText('Ended');
+  await expect(page.locator('#script-end')).toBeDisabled();
+  // The packaged character keeps working after the package is gone.
+  await pick(page, 'animation', 'Wave');
+  await page.click('#play');
+  await page.click('.tab[data-tab=requests]');
+  await expect(status(page, 'ada', 'Wave')).toHaveText('completed');
+  expect(errors).toEqual([]);
+});
+
+test('exports a request sequence as CharacterScript and runs it from the Script tab', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await load(page, 'TestBot');
+  await load(page, 'TestBot');
+  await page.click('.tab[data-tab=sequence]');
+  const add = async (who: string, action: string, text?: string) => {
+    await page.selectOption('#step-character', who);
+    await page.selectOption('#step-action', action);
+    if (text !== undefined) await page.fill('#step-text', text);
+    await page.click('#step-add');
+  };
+  await add('TestBot', 'play', 'Greet');
+  await add('TestBot (2)', 'speak', 'Exported line');
+  await add('TestBot', 'play', 'Wave');
+  await page.click('#sequence-export');
+  await expect(page.locator('#tab-script')).toBeVisible();
+  await expect(page.locator('#status')).toHaveText(/^Exported 3 step\(s\) as CharacterScript/);
+  await expect(page.locator('#script-status')).toHaveText('Valid');
+  await expect(page.locator('#script-bindings select')).toHaveCount(2);
+  for (const select of await page.locator('#script-bindings select').all()) await expect(select).not.toHaveValue('');
+  await expect(page.locator('#script-run')).toBeEnabled();
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 20_000 });
+  await page.click('.tab[data-tab=requests]');
+  await expect(status(page, 'TestBot (2)', /^Speak: Exported line/)).toHaveText('completed');
+  await expect(status(page, 'TestBot', 'Wave')).toHaveText('completed');
+  expect(await page.evaluate(() => (window as any).scriptedSpeech.spoken)).toEqual(['Exported line']);
+  expect(errors).toEqual([]);
+});
+
+// String building in a tight loop. Every SLICE iterations a 1 ms Sleep lets logical time pass: one execution may run at most 100,000
+// work units at one logical time (CharacterScript.md §17, error 1050).
+const HEAVY = `Version 1.0
+Public Sub Main()
+    Dim i As Long
+    Dim s As String
+    For i = 1 To ITERATIONS
+        s = s & Chr(65 + (i Mod 26))
+        If Len(s) > 2000 Then s = Mid(s, 1000)
+        If i Mod SLICE = 0 Then Sleep 1
+    Next
+End Sub
+`;
+const heavy = (iterations: number, slice: number) => HEAVY.replace('ITERATIONS', String(iterations)).replace('SLICE', String(slice));
+
+test('keeps the page responsive while a CPU-heavy script runs, which completes, hits the work limit or can be stopped', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await load(page, 'TestBot');
+  await scriptTab(page);
+  await setScript(page, heavy(400_000, 10_000));
+  await page.click('#script-validate');
+  await expect(page.locator('#script-status')).toHaveText('Valid');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  // Animation frames keep coming while the script computes (the work is spread over frames by the advance budget).
+  const measured = await page.evaluate(() => new Promise<{ count: number; maxGap: number }>((resolve) => {
+    const start = performance.now();
+    let last = start, maxGap = 0, count = 0;
+    const tick = (t: number) => {
+      maxGap = Math.max(maxGap, t - last);
+      last = t;
+      count++;
+      if (t - start < 1000) requestAnimationFrame(tick);
+      else resolve({ count, maxGap });
+    };
+    requestAnimationFrame(tick);
+  }));
+  await expect(page.locator('#script-status')).toHaveText('Running'); // the measurement happened during the computation
+  expect(measured.count).toBeGreaterThan(20);
+  expect(measured.maxGap).toBeLessThan(250);
+  // A click is handled promptly while it computes: switching tabs and back.
+  const clicked = Date.now();
+  await page.click('.tab[data-tab=requests]');
+  await expect(page.locator('#tab-requests')).toBeVisible();
+  await scriptTab(page);
+  expect(Date.now() - clicked).toBeLessThan(2000);
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await expect(page.locator('#script-status')).toHaveText('Completed', { timeout: 90_000 });
+
+  // Without the Sleep the whole loop runs at one logical time: the work limit ends it as an error, the page stays usable.
+  await setScript(page, heavy(400_000, 1_000_000));
+  await expect(page.locator('#script-info')).toContainText('changed — applies to next Run'); // the completed instance stays shown
+  await page.click('#script-validate');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Failed', { timeout: 30_000 });
+  await expect(page.locator('#script-info')).toContainText('error 1050');
+
+  // A computation far too long to wait for: Stop ends it.
+  await setScript(page, heavy(100_000_000, 10_000));
+  await page.click('#script-validate');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await frames(page, 10);
+  await page.click('#script-stop');
+  await expect(page.locator('#script-status')).toHaveText('Cancelled');
+  await page.click('#script-end');
+  await expect(page.locator('#script-status')).toHaveText('Ended');
+  expect(errors).toEqual([]);
+});
+
+test('advances the host once per frame: logical time follows real time and a manual request starts at its frame', async ({ page }) => {
+  const errors = await openPlayer(page);
+  await load(page, 'TestBot');
+  await scriptTab(page);
+  // Logical time (the script host's processed time) follows real time one to one with or without a script.
+  const sample = () => page.evaluate(() => new Promise<{ real: number; logical: number }>((resolve) => requestAnimationFrame(() => resolve({
+    real: performance.now(), logical: Number(document.querySelector('#script-time')!.textContent!.replace(/[^\d.]/g, '')) * 1000,
+  }))));
+  const a = await sample();
+  await page.waitForFunction((t) => Number(document.querySelector('#script-time')!.textContent!.replace(/[^\d.]/g, '')) * 1000 > t, a.logical + 1500);
+  const b = await sample();
+  // The live view refreshes every 200 ms: allow that much on either side.
+  expect(Math.abs((b.logical - a.logical) - (b.real - a.real))).toBeLessThan(450);
+
+  // A manual Play made between frames is queued at the current logical time and started by the host's tick at that same time: the
+  // host's tick never moves the clock on its own.
+  await page.click('.tab[data-tab=requests]');
+  await pick(page, 'animation', 'Wave');
+  await page.click('#play');
+  const row = requestRow(page, 'TestBot', 'Wave').last();
+  await expect(row.locator('td:nth-child(8)')).toHaveText('completed');
+  const queued = Number(await row.locator('td:nth-child(5)').textContent());
+  const started = Number(await row.locator('td:nth-child(6)').textContent());
+  const ended = Number(await row.locator('td:nth-child(7)').textContent());
+  expect(started).toBe(queued);
+  expect(ended - started).toBe(300); // two 150 ms frames in logical time
+  expect(errors).toEqual([]);
+});
+
+test('opens drag-and-dropped characters and packages, and disposes a running script cleanly on reload', async ({ page }) => {
+  const errors = await openPlayer(page);
+  const acs = [...actor('Dropped')];
+  const pack = [...samplePackage()];
+  await page.evaluate(({ acs, pack }) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([new Uint8Array(acs)], 'Dropped.acs'));
+    transfer.items.add(new File([new Uint8Array(pack)], 'dropped.charpack'));
+    for (const type of ['dragenter', 'dragover', 'drop']) window.dispatchEvent(new DragEvent(type, { dataTransfer: transfer, bubbles: true, cancelable: true }));
+  }, { acs, pack });
+  await expect(names(page)).toHaveText(['Dropped']);
+  await expect(page.locator('#package-status')).toHaveText('Opened (structure checked)');
+  await expect(page.locator('#drop-overlay')).toBeHidden();
+  await page.click('button[data-open-script=forever]');
+  await page.click('#script-validate');
+  await page.click('#script-run');
+  await expect(page.locator('#script-status')).toHaveText('Running');
+  await expect(names(page)).toHaveText(['Dropped', 'bit (script)']);
+  await page.reload();
+  await expect(page.locator('#status')).toHaveText('Ready.');
+  await expect(page.locator('#stage canvas')).toHaveCount(0);
+  await expect(page.locator('#character-list li[role=option]')).toHaveCount(0);
+  await page.click('.tab[data-tab=package]');
+  await expect(page.locator('#package-empty')).toBeVisible();
   expect(errors).toEqual([]);
 });

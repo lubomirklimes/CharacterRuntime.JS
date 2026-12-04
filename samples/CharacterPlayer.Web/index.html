@@ -12,10 +12,10 @@
   <div class="app">
     <header class="toolbar" role="toolbar" aria-label="Player">
       <span class="brand">CharacterPlayer</span>
-      <label class="btn primary" title="Open local ACS characters (2.x or 1.5); several files may be selected, the same file may be opened again">
-        Open…<input id="file-input" type="file" accept=".acs,.ACS" multiple hidden>
+      <label class="btn primary" title="Open local ACS characters (2.x or 1.5), a CharacterPack (.charpack) or a CharacterScript (.charscript); several files may be selected, the same file may be opened again">
+        Open…<input id="file-input" type="file" accept=".acs,.charpack,.charscript" multiple hidden>
       </label>
-      <button id="url-toggle" title="Load a character from a URL (the server must allow cross-origin requests)">URL…</button>
+      <button id="url-toggle" title="Load a character or a package (.charpack) from a URL (the server must allow cross-origin requests)">URL…</button>
       <button id="remove" title="Remove (unload) the selected character (Del)">Remove</button>
       <span class="sep"></span>
       <button id="show" title="Show the selected character (F7)">Show</button>
@@ -37,7 +37,7 @@
     </header>
 
     <form id="url-bar" class="urlbar" hidden>
-      <input id="url-input" type="url" placeholder="https://example.com/characters/character.acs" required aria-label="Character URL">
+      <input id="url-input" type="url" placeholder="https://example.com/characters/character.acs" required aria-label="Character or package URL">
       <button type="submit" class="primary">Load</button>
       <button type="button" id="url-cancel">Cancel</button>
     </form>
@@ -70,8 +70,8 @@
         </div>
         <div id="stage-wrap" class="stage-wrap bg-light">
           <div id="stage" class="stage" aria-label="Character stage"></div>
-          <div id="stage-hint" class="stage-hint">Open or drop a character file (ACS 2.x or ACS 1.5)</div>
-          <div id="drop-overlay" class="drop-overlay" hidden>Drop .acs files to load them</div>
+          <div id="stage-hint" class="stage-hint">Open or drop a character (ACS 2.x or ACS 1.5) or a CharacterPack</div>
+          <div id="drop-overlay" class="drop-overlay" hidden>Drop .acs, .charpack or .charscript files to open them</div>
         </div>
         <div id="splitter" class="splitter" title="Drag to resize" role="separator" aria-orientation="horizontal"></div>
         <div id="bottom" class="bottom">
@@ -79,6 +79,8 @@
             <button role="tab" class="tab" data-tab="requests" aria-selected="true">Requests</button>
             <button role="tab" class="tab" data-tab="sequence" aria-selected="false">Sequence</button>
             <button role="tab" class="tab" data-tab="events" aria-selected="false">Events</button>
+            <button role="tab" class="tab" data-tab="package" aria-selected="false">Package</button>
+            <button role="tab" class="tab" data-tab="script" aria-selected="false">Script</button>
           </div>
 
           <div class="tab-panel" id="tab-requests" role="tabpanel">
@@ -115,6 +117,7 @@
               <button type="button" id="sequence-save" title="Download the sequence as a JSON file">Save…</button>
               <button type="button" id="sequence-load" title="Load a saved sequence (JSON)">Load…</button>
               <button type="button" id="sequence-clear" title="Remove every step">Clear</button>
+              <button type="button" id="sequence-export" title="Export as CharacterScript: open an equivalent program in the Script tab (save it there as .charscript)">Export as CharacterScript</button>
               <span id="sequence-status" class="muted"></span>
             </form>
             <div class="table-wrap">
@@ -146,6 +149,9 @@
               </table>
             </div>
           </div>
+
+          <div class="tab-panel" id="tab-package" role="tabpanel" hidden></div>
+          <div class="tab-panel" id="tab-script" role="tabpanel" hidden></div>
         </div>
       </section>
 

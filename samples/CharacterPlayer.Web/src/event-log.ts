@@ -1,7 +1,7 @@
 import type { AgentEvent } from '@lubomirklimes/character-runtime/browser';
 
 /** Event history categories. Frames, sounds, words/mouth and balloon updates are frequent and hidden by default. */
-export const CATEGORIES = ['Player', 'Request', 'Animation', 'Frame', 'Sound', 'Visibility', 'Idle', 'Movement', 'Speech', 'Words/mouth', 'Balloon', 'Error'] as const;
+export const CATEGORIES = ['Player', 'Package', 'Script', 'Request', 'Animation', 'Frame', 'Sound', 'Visibility', 'Idle', 'Movement', 'Speech', 'Words/mouth', 'Balloon', 'Error'] as const;
 export type EventCategory = (typeof CATEGORIES)[number];
 export const HIDDEN_BY_DEFAULT: ReadonlySet<EventCategory> = new Set(['Frame', 'Sound', 'Words/mouth', 'Balloon']);
 

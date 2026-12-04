@@ -1,6 +1,14 @@
 import {
-  BrowserCharacterHost, CharacterStyle, WaveAudio, languageOfLangId, type AgentEvent, type AgentRequest, type CharacterAgent, type SpeechVoice,
+  CharacterSource, CharacterStyle, WaveAudio, languageOfLangId, type AgentEvent, type AgentOptions, type AgentRequest, type BrowserCharacterHost, type CharacterAgent,
+  type SpeechVoice,
 } from '@lubomirklimes/character-runtime/browser';
+import type { CharacterOrigin, PlayerCharacter, PlayerContext } from './player-types.js';
+import { exportSequence } from './sequence-export.js';
+import { PackageSession } from './package.js';
+import { PackageView } from './package-view.js';
+import { PlayerRuntime } from './runtime.js';
+import { ScriptSession } from './script.js';
+import { ScriptView } from './script-view.js';
 import { byId, download, h, ms, pickFile, setOptions } from './dom.js';
 import { CATEGORIES, EventLog, HIDDEN_BY_DEFAULT, type EventCategory, type LogRow } from './event-log.js';
 import { isTerminal, RequestList, speechText, type RequestRow } from './requests.js';
@@ -12,6 +20,7 @@ import {
 interface Loaded {
   readonly agent: CharacterAgent;
   readonly displayName: string;
+  readonly origin: CharacterOrigin;
   readonly fileName: string;
   readonly bytes: number | null;
   readonly loadMs: number;
@@ -40,11 +49,17 @@ const js = (value: string) => JSON.stringify(value.length > 40 ? value.slice(0, 
  * the player keeps no scheduler, timer, compositor or speech engine of its own. Request status, frames and speech progress shown here are
  * read from the runtime (request handles, agent state and events).
  */
-export class PlayerApp {
+export class PlayerApp implements PlayerContext {
+  readonly runtime: PlayerRuntime;
   readonly host: BrowserCharacterHost;
+  readonly packages: PackageSession;
+  readonly script: ScriptSession;
+  private readonly packageView: PackageView;
+  private readonly scriptView: ScriptView;
+  private packageRequests = 0;
   readonly log = new EventLog(5000);
   readonly requests = new RequestList(300);
-  private readonly characters: Loaded[] = [];
+  private readonly list: Loaded[] = [];
   private readonly names = new Map<number, string>();
   private selected: Loaded | null = null;
   private selectedRequest: string | null = null;
@@ -63,9 +78,44 @@ export class PlayerApp {
   private readonly stage = byId('stage');
 
   constructor() {
-    this.host = new BrowserCharacterHost(this.stage);
+    this.runtime = new PlayerRuntime(this.stage);
+    this.host = this.runtime.host;
     this.options = loadOptions();
+    // Runtime events reach the log from both sources: the script host's advance (the clock moves only there) and the host's tick at the
+    // unchanged time (work due after calls made between frames).
+    this.disposers.push(this.runtime.onFrame((result) => {
+      if (result.runtimeEvents.length > 0) this.onEvents(result.runtimeEvents);
+    }));
     this.disposers.push(this.host.onEvents((events) => this.onEvents(events)));
+    const scripts = this.runtime.scripts;
+    // Characters a script loads get the player's options for new characters (Web Audio, browser speech, a seed); the script host makes
+    // them start hidden at (0, 0) under their id. They are listed as script characters, owned by their script instance.
+    scripts.characterOptions = () => this.characterOptions(Math.floor(Math.random() * 0x7fffffff));
+    scripts.onCharacterLoaded = (e) => this.addScriptCharacter(e.agent, e.id);
+    scripts.onCharacterUnloaded = (e) => this.removeScriptCharacter(e.agent);
+    this.packages = new PackageSession();
+    this.script = new ScriptSession(scripts, this, this.packages);
+    // Closing or replacing the package first ends a script instance that runs from it (it reads the package lazily).
+    this.packages.closing = (pack, reason) => this.script.endIfFrom(pack, reason);
+    this.packageView = new PackageView(byId('tab-package'), this.packages, {
+      onLoadCharacter: (id) => void this.loadPackageCharacter(id),
+      onOpenScript: (id) => {
+        if (this.script.openFromPackage(id)) {
+          this.scriptView.render();
+          this.showTab('script');
+        }
+        this.packageView.render();
+      },
+      onClose: () => this.closePackage(),
+      onLanguageChanged: () => {
+        this.script.languageChanged();
+        this.scriptView.render();
+      },
+    });
+    this.scriptView = new ScriptView(byId('tab-script'), this.script, { onChanged: () => this.renderCharacters() });
+    this.disposers.push(this.runtime.onFrame((result) => this.script.take(result)));
+    this.packageView.render();
+    this.scriptView.render();
     if (this.host.speech) {
       this.disposers.push(this.host.speech.onUtterance((o) => {
         const name = this.names.get(o.agentId) ?? `#${o.agentId}`;
@@ -83,8 +133,41 @@ export class PlayerApp {
     this.bindKeyboard();
     this.bindLayout();
     this.renderAll();
+    this.runtime.start();
     this.liveTimer = window.setInterval(() => this.updateLive(), LIVE_INTERVAL_MS);
     window.addEventListener('pagehide', () => this.dispose());
+  }
+
+  // ---- player context (Package and Script tabs) ----------------------------------------------------------------------------------
+
+  get characters(): readonly PlayerCharacter[] {
+    return this.list;
+  }
+
+  note(category: 'Script' | 'Package', text: string, error = false): void {
+    this.log.note(this.now(), category === 'Script' ? 'script' : 'package', 0, text, error ? 'Error' : category);
+  }
+
+  track(request: AgentRequest, character: string): void {
+    this.requests.track(request, character);
+    this.requestsDirty = true;
+  }
+
+  seed(): number {
+    return Math.floor(Math.random() * 0x7fffffff);
+  }
+
+  /** The options of a character the player creates (the browser host adds audio and speech to the characters it creates itself). */
+  private characterOptions(seed: number): Omit<AgentOptions, 'clock'> {
+    const o = this.options;
+    const audio = this.host.audio;
+    return {
+      seed,
+      idle: o.idleOnOpen ? { enabled: true, firstDelayMs: o.idleDelaySeconds * 1000, intervalMs: o.idleDelaySeconds * 1000 } : false,
+      ...(o.speechAudioOnOpen ? { speechEnabled: true } : {}),
+      ...(audio ? { audio: () => audio.createOutput(), speechAudio: () => audio.createOutput() } : {}),
+      ...(this.host.speech?.available ? { speech: this.host.speech } : {}),
+    };
   }
 
   private now(): number {
@@ -100,37 +183,10 @@ export class PlayerApp {
     this.setStatus(`Opening ${fileName}…`);
     this.updateCommands();
     const started = performance.now();
-    const seed = Math.floor(Math.random() * 0x7fffffff);
-    const o = this.options;
     try {
-      const agent = await this.host.load(input, {
-        seed,
-        idle: o.idleOnOpen ? { enabled: true, firstDelayMs: o.idleDelaySeconds * 1000, intervalMs: o.idleDelaySeconds * 1000 } : false,
-        ...(o.speechAudioOnOpen ? { speechEnabled: true } : {}),
-      });
+      const source = await CharacterSource.load(input);
       if (this.disposed) return null;
-      const loadMs = performance.now() - started;
-      const base = agent.name;
-      const same = this.characters.filter((c) => c.agent.name === base).length;
-      const loaded: Loaded = {
-        agent, displayName: same === 0 ? base : `${base} (${same + 1})`, fileName, bytes: typeof input === 'string' ? null : input.size, loadMs, seed,
-        animation: null, state: null,
-      };
-      loaded.animation = agent.animations.find((a) => /^(greet|greeting|wave)$/i.test(a) && !agent.source.document.isUnavailable(a))
-        ?? agent.animations.find((a) => !agent.source.document.isUnavailable(a)) ?? null;
-      loaded.state = agent.states.find((s) => agent.character.states.get(s)!.length > 0) ?? null;
-      this.place(agent);
-      this.characters.push(loaded);
-      this.names.set(agent.id, loaded.displayName);
-      const c = agent.character;
-      const unavailable = agent.source.document.unavailableAnimations;
-      this.log.note(this.now(), loaded.displayName, agent.id,
-        `Opened ${fileName} (${formatName(agent)}, ${c.width} × ${c.height}, ${c.animations.length} animations, ${c.states.size} states, seed ${seed}) in ${Math.round(loadMs)} ms.`);
-      if (unavailable.length > 0) this.log.note(this.now(), loaded.displayName, agent.id, `${unavailable.length} animation(s) unavailable: ${unavailable.map((u) => u.name).join(', ')}.`, 'Error');
-      this.select(loaded);
-      if (o.showOnOpen) this.submit(loaded, 'show()', (a) => a.show());
-      this.setStatus(`${loaded.displayName}: ${c.animations.length} animations, ${c.states.size} states, loaded in ${Math.round(loadMs)} ms.`);
-      return agent;
+      return this.addCharacter(source, 'file', fileName, typeof input === 'string' ? null : input.size, started);
     } catch (e) {
       const message = (e as Error).message;
       const hint = typeof input === 'string' && e instanceof TypeError ? ' The server may not allow cross-origin requests.' : '';
@@ -141,6 +197,165 @@ export class PlayerApp {
       this.loading--;
       this.renderAll();
     }
+  }
+
+  /** Opens local files by type: characters (.acs), a package (.charpack, the last one wins) and a script (.charscript) into the Script tab. */
+  async openFiles(files: readonly File[]): Promise<void> {
+    const kind = (f: File) => (/\.charpack$/i.test(f.name) ? 'pack' : /\.charscript$/i.test(f.name) ? 'script' : /\.acs$/i.test(f.name) ? 'acs' : null);
+    const ignored = files.filter((f) => kind(f) === null);
+    if (ignored.length > 0) this.setStatus(`Ignored ${ignored.length} file(s) that are not .acs characters, .charpack packages or .charscript scripts.`, true);
+    for (const file of files) {
+      const k = kind(file);
+      if (k === 'acs') await this.load(file);
+      else if (k === 'pack') await this.openPackage(file);
+      else if (k === 'script') {
+        await this.scriptView.openFile(file);
+        this.showTab('script');
+      }
+    }
+  }
+
+  /** Loads a character or a package (by its .charpack extension) from a URL. */
+  async openUrl(url: string): Promise<void> {
+    if (/\.charpack$/i.test(url.split(/[?#]/)[0]!)) await this.openPackage(url);
+    else await this.load(url);
+  }
+
+  /**
+   * Opens a package from a local file or a URL (its bytes stay in the browser), replacing the open one: a script instance created from the
+   * old package is ended first; characters already loaded from it stay. Opening checks the structure; nothing is executed or loaded.
+   */
+  async openPackage(input: File | string): Promise<boolean> {
+    const fileName = typeof input === 'string' ? decodeURIComponent(input.split(/[?#]/)[0]!.split('/').pop() || input) : input.name;
+    const token = ++this.packageRequests;
+    this.loading++;
+    this.setStatus(`Opening ${fileName}…`);
+    this.updateCommands();
+    try {
+      let bytes: Uint8Array;
+      if (typeof input === 'string') {
+        const response = await fetch(input);
+        if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } else {
+        bytes = new Uint8Array(await input.arrayBuffer());
+      }
+      // A later open (or the player's disposal) superseded this one while the bytes were read.
+      if (this.disposed || token !== this.packageRequests) return false;
+      const result = this.packages.open(bytes, fileName);
+      const pack = result.pack;
+      const text = pack
+        ? `Opened package ${pack.manifest.id} ${pack.manifest.version}: ${pack.characters.length} character(s), ${pack.scripts.length} script(s), ${pack.resources.length} resource(s).`
+        : `Package ${fileName} refused: ${result.error ? `${result.error.code} — ${result.error.message}` : 'invalid package'}`;
+      this.note('Package', text, !pack);
+      this.setStatus(text, !pack);
+      this.showTab('package');
+      return !!pack;
+    } catch (e) {
+      const message = (e as Error).message;
+      const hint = typeof input === 'string' && e instanceof TypeError ? ' The server may not allow cross-origin requests.' : '';
+      this.setStatus(`Cannot open ${fileName}: ${message}${hint}`, true);
+      this.note('Package', `Cannot open ${fileName}: ${message}${hint}`, true);
+      return false;
+    } finally {
+      this.loading--;
+      this.packageView.render();
+      this.renderAll();
+    }
+  }
+
+  /** Loads one character of the open package into the stage (the package's own entry; the player owns the character). */
+  loadPackageCharacter(id: string): CharacterAgent | null {
+    const pack = this.packages.pack;
+    if (!pack) return null;
+    const started = performance.now();
+    const result = this.packages.openCharacter(id);
+    this.packageView.render();
+    if (!result?.source) {
+      const text = `Character ${id} not loaded: ${result?.error ? `${result.error.code} — ${result.error.message}` : 'unknown character'}`;
+      this.setStatus(text, true);
+      this.note('Package', text, true);
+      return null;
+    }
+    const entry = pack.characters.find((c) => c.id === id);
+    const name = entry?.name?.resolve(this.packages.languages ?? undefined) ?? null;
+    return this.addCharacter(result.source, 'package', `${pack.manifest.id}/${id}`, entry?.size ?? null, started, name ?? undefined);
+  }
+
+  /** Closes the package: a script instance running from it ends; characters loaded from it stay. */
+  closePackage(): void {
+    if (!this.packages.pack && !this.packages.opened) return;
+    this.packages.close();
+    this.note('Package', 'Closed the package.');
+    this.setStatus('Closed the package.');
+    this.packageView.render();
+    this.renderAll();
+  }
+
+  /**
+   * Hosts an agent for an opened source (a file, a URL or a character of the open package) and lists it. The player owns it: a package
+   * character keeps its bytes when the package is closed.
+   */
+  addCharacter(source: CharacterSource, origin: 'file' | 'package', fileName: string, bytes: number | null, started = performance.now(), label?: string): CharacterAgent {
+    const seed = this.seed();
+    const agent = this.host.add(source, this.characterOptions(seed));
+    const loadMs = performance.now() - started;
+    const base = label ?? agent.name;
+    const same = this.list.filter((c) => c.displayName === base || c.displayName.startsWith(`${base} (`)).length;
+    const loaded: Loaded = {
+      agent, displayName: same === 0 ? base : `${base} (${same + 1})`, origin, fileName, bytes, loadMs, seed, animation: null, state: null,
+    };
+    this.chooseDefaults(loaded);
+    this.place(agent);
+    this.list.push(loaded);
+    this.names.set(agent.id, loaded.displayName);
+    const c = agent.character;
+    const unavailable = agent.source.document.unavailableAnimations;
+    this.log.note(this.now(), loaded.displayName, agent.id,
+      `Opened ${fileName} (${formatName(agent)}, ${c.width} × ${c.height}, ${c.animations.length} animations, ${c.states.size} states, seed ${seed}) in ${Math.round(loadMs)} ms.`);
+    if (unavailable.length > 0) this.log.note(this.now(), loaded.displayName, agent.id, `${unavailable.length} animation(s) unavailable: ${unavailable.map((u) => u.name).join(', ')}.`, 'Error');
+    this.select(loaded);
+    if (this.options.showOnOpen) this.submit(loaded, 'show()', (a) => a.show());
+    this.setStatus(`${loaded.displayName}: ${c.animations.length} animations, ${c.states.size} states, loaded in ${Math.round(loadMs)} ms.`);
+    return agent;
+  }
+
+  private chooseDefaults(loaded: Loaded): void {
+    const agent = loaded.agent;
+    loaded.animation = agent.animations.find((a) => /^(greet|greeting|wave)$/i.test(a) && !agent.source.document.isUnavailable(a))
+      ?? agent.animations.find((a) => !agent.source.document.isUnavailable(a)) ?? null;
+    loaded.state = agent.states.find((s) => agent.character.states.get(s)!.length > 0) ?? null;
+  }
+
+  /** A script loaded a character (`LoadCharacter`): the host presents it and the list shows it as owned by the script. */
+  private addScriptCharacter(agent: CharacterAgent, id: string): void {
+    if (this.disposed) return;
+    this.host.attach(agent);
+    const same = this.list.filter((c) => c.origin === 'script' && c.agent.name === agent.name).length;
+    const loaded: Loaded = {
+      agent, displayName: `${id} (script${same === 0 ? '' : ` ${same + 1}`})`, origin: 'script', fileName: id, bytes: null, loadMs: 0, seed: 0,
+      animation: null, state: null,
+    };
+    this.chooseDefaults(loaded);
+    this.list.push(loaded);
+    this.names.set(agent.id, loaded.displayName);
+    this.log.note(this.now(), loaded.displayName, agent.id, `The script loaded character "${id}".`, 'Script');
+    if (!this.selected) this.select(loaded);
+    else this.renderAll();
+  }
+
+  /** The script host unloaded a script character (Unload, End or disposal): its view and list entry go. */
+  private removeScriptCharacter(agent: CharacterAgent): void {
+    this.host.remove(agent);
+    const index = this.list.findIndex((c) => c.agent === agent);
+    if (index < 0) return;
+    const [loaded] = this.list.splice(index, 1);
+    this.requests.removeCharacter(agent);
+    if (this.disposed) return;
+    this.log.note(this.now(), loaded!.displayName, agent.id, `The script unloaded character "${loaded!.fileName}".`, 'Script');
+    if (this.selected === loaded) this.select(this.list[Math.min(index, this.list.length - 1)] ?? null);
+    this.requestsDirty = true;
+    this.renderAll();
   }
 
   /**
@@ -154,7 +369,7 @@ export class PlayerApp {
     if (fit < 1) agent.scale = Math.max(0.25, Math.floor(fit * 4) / 4);
     const s = agent.scale;
     const y = Math.round(Math.max(0, (sh - hgt * s) / 2));
-    const others = this.characters.map((c) => c.agent);
+    const others = this.list.map((c) => c.agent);
     let x = others.length === 0 ? (sw - w * s) / 2 : Math.max(...others.map((o) => o.position.x + o.character.width * o.scale)) + 16;
     if (x + w * s > sw) x = 16 * (others.length % 4);
     agent.setPosition(Math.round(Math.max(0, x)), y);
@@ -163,22 +378,37 @@ export class PlayerApp {
   /** Removes one character: its requests end (reason `disposed`), its speech and sounds stop and its canvas and balloon are removed. */
   remove(loaded: Loaded | null = this.selected): void {
     if (!loaded) return;
-    const index = this.characters.indexOf(loaded);
+    const index = this.list.indexOf(loaded);
     if (index < 0) return;
+    const blocked = this.removeBlockedReason(loaded);
+    if (blocked) {
+      this.setStatus(`${loaded.displayName} cannot be removed: ${blocked}.`, true);
+      return;
+    }
     const pending = [loaded.agent.activeRequest, ...loaded.agent.queuedRequests].filter((r): r is AgentRequest => r !== null);
-    this.characters.splice(index, 1);
+    this.list.splice(index, 1);
     this.host.remove(loaded.agent);
     this.requests.removeCharacter(loaded.agent);
     this.log.note(this.now(), loaded.displayName, loaded.agent.id, `Removed ${loaded.displayName}; ${pending.length} request(s) ended with reason ${pending[0]?.reason ?? 'disposed'}.`);
-    this.setStatus(this.characters.length === 0 ? 'No character loaded.' : `Removed ${loaded.displayName}. ${this.characters.length} character(s) loaded.`);
-    if (this.selected === loaded) this.select(this.characters[Math.min(index, this.characters.length - 1)] ?? null);
+    this.setStatus(this.list.length === 0 ? 'No character loaded.' : `Removed ${loaded.displayName}. ${this.list.length} character(s) loaded.`);
+    if (this.selected === loaded) this.select(this.list[Math.min(index, this.list.length - 1)] ?? null);
     this.requestsDirty = true;
     this.renderAll();
   }
 
+  /**
+   * Why a character cannot be removed now, or null: a script character belongs to its script instance (End unloads it); a character
+   * bound to the script as a host character stays while the instance lives.
+   */
+  private removeBlockedReason(loaded: Loaded): string | null {
+    if (loaded.origin === 'script') return 'owned by the running script — use End in the Script tab';
+    const name = this.script.hostBindingOf(loaded.agent);
+    return name !== null ? `bound to the script as host character "${name}" — End the script first` : null;
+  }
+
   private select(loaded: Loaded | null): void {
     this.selected = loaded;
-    for (const c of this.characters) this.host.canvasOf(c.agent)?.classList.toggle('selected', c === loaded && this.characters.length > 1);
+    for (const c of this.list) this.host.canvasOf(c.agent)?.classList.toggle('selected', c === loaded && this.list.length > 1);
     if (loaded) {
       byId<HTMLInputElement>('target-x').value = String(Math.round(loaded.agent.position.x));
       byId<HTMLInputElement>('target-y').value = String(Math.round(loaded.agent.position.y));
@@ -188,11 +418,11 @@ export class PlayerApp {
   }
 
   private byName(name: string): CharacterAgent | null {
-    return (this.characters.find((c) => c.displayName === name) ?? this.characters.find((c) => c.agent.name === name))?.agent ?? null;
+    return (this.list.find((c) => c.displayName === name) ?? this.list.find((c) => c.agent.name === name))?.agent ?? null;
   }
 
   private loadedOf(agent: CharacterAgent): Loaded | undefined {
-    return this.characters.find((c) => c.agent === agent);
+    return this.list.find((c) => c.agent === agent);
   }
 
   // ---- runtime calls -------------------------------------------------------------------------------------------------------------
@@ -291,7 +521,7 @@ export class PlayerApp {
     this.log.addEvents(events, (id) => this.names.get(id) ?? null);
     let changed = false;
     for (const e of events) {
-      const loaded = this.characters.find((c) => c.agent.id === e.agentId);
+      const loaded = this.list.find((c) => c.agent.id === e.agentId);
       if (loaded && this.requests.apply(loaded.agent, loaded.displayName, e)) changed = true;
       if (e.type === 'visibility') changed = true;
     }
@@ -308,7 +538,7 @@ export class PlayerApp {
     files.addEventListener('change', async () => {
       const list = [...(files.files ?? [])];
       files.value = '';
-      for (const file of list) await this.load(file);
+      await this.openFiles(list);
     });
     const urlBar = byId<HTMLFormElement>('url-bar');
     const urlInput = byId<HTMLInputElement>('url-input');
@@ -322,7 +552,7 @@ export class PlayerApp {
       const url = urlInput.value.trim();
       if (!url) return;
       urlBar.hidden = true;
-      void this.load(url);
+      void this.openUrl(url);
     });
     byId('remove').addEventListener('click', () => this.remove());
     const fast = () => byId<HTMLInputElement>('fast').checked;
@@ -351,8 +581,8 @@ export class PlayerApp {
     list.addEventListener('keydown', (e) => {
       if (e.key === 'Delete') this.remove();
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const i = this.selected ? this.characters.indexOf(this.selected) : -1;
-        const next = this.characters[Math.max(0, Math.min(this.characters.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
+        const i = this.selected ? this.list.indexOf(this.selected) : -1;
+        const next = this.list[Math.max(0, Math.min(this.list.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
         if (next) this.select(next);
         e.preventDefault();
       }
@@ -369,12 +599,12 @@ export class PlayerApp {
 
   private renderCharacters(): void {
     const list = byId('character-list');
-    byId('character-count').textContent = this.characters.length ? `(${this.characters.length})` : '';
-    if (this.characters.length === 0) {
+    byId('character-count').textContent = this.list.length ? `(${this.list.length})` : '';
+    if (this.list.length === 0) {
       list.replaceChildren(h('li', { className: 'empty', text: 'No character loaded.' }));
       return;
     }
-    list.replaceChildren(...this.characters.map((c) => {
+    list.replaceChildren(...this.list.map((c) => {
       const unavailable = c.agent.source.document.unavailableAnimations.length;
       const warnings = c.agent.character.warnings.length;
       const item = h('li', { role: 'option', 'aria-selected': c === this.selected ? 'true' : 'false', title: `${c.fileName}${c.agent.isPaused ? ' (paused)' : ''}` },
@@ -486,7 +716,9 @@ export class PlayerApp {
       if (agent) {
         const loaded = this.loadedOf(agent);
         if (loaded && loaded !== this.selected) this.select(loaded);
-        this.drag = { agent, dx: p.x - agent.position.x, dy: p.y - agent.position.y, x: p.x, y: p.y, moved: false, pointer: e.pointerId };
+        // A running script observes clicks on its characters (Click, DoubleClick events); host input taken at the next advance.
+        this.script.reportClick(agent, this.now());
+        this.drag ={ agent, dx: p.x - agent.position.x, dy: p.y - agent.position.y, x: p.x, y: p.y, moved: false, pointer: e.pointerId };
         stage.setPointerCapture(e.pointerId);
       } else if (this.selected) {
         // Empty stage: walk the selected character so that its centre arrives at the point.
@@ -572,10 +804,7 @@ export class PlayerApp {
       e.preventDefault();
       depth = 0;
       overlay.hidden = true;
-      const files = [...(e.dataTransfer?.files ?? [])];
-      const acs = files.filter((f) => /\.acs$/i.test(f.name));
-      if (acs.length < files.length) this.setStatus(`Ignored ${files.length - acs.length} file(s) that are not .acs characters.`, true);
-      for (const file of acs) await this.load(file);
+      await this.openFiles([...(e.dataTransfer?.files ?? [])]);
     });
   }
 
@@ -804,9 +1033,10 @@ export class PlayerApp {
     set('speech-browser', s ? `Browser speech: ${s.voices} voice(s); ${s.submitted} submitted, ${s.started} started, ${s.ended} ended, ${s.errors} error(s), ${s.cancelled} cancelled. ${s.status}`
       : 'This browser has no speech synthesis: speech is paced with approximate lip-sync and no audio.');
     const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
-    set('runtime-status', `${this.characters.length} character(s) · ${this.log.rows.length} event(s) kept${memory ? ` · JS heap ${Math.round(memory.usedJSHeapSize / 1048576)} MiB` : ''}`);
+    set('runtime-status', `${this.list.length} character(s) · ${this.log.rows.length} event(s) kept${memory ? ` · JS heap ${Math.round(memory.usedJSHeapSize / 1048576)} MiB` : ''}`);
     if (this.requestsDirty) this.renderRequests();
     if (this.run) this.renderSequenceStatus();
+    if (!byId('tab-script').hidden) this.scriptView.update();
     this.updateCommands();
   }
 
@@ -831,13 +1061,14 @@ export class PlayerApp {
     disable('request-interrupt', !row || row.status !== 'running' || !this.loadedOf(row.agent)?.animation);
     disable('request-wait', !open || none || row!.agent === loaded!.agent);
     const running = !!this.run && !this.run.finished;
-    disable('sequence-run', running || this.steps.length === 0 || this.characters.length === 0);
+    disable('sequence-run', running || this.steps.length === 0 || this.list.length === 0);
     disable('sequence-stop', !running);
-    disable('sequence-replay', !this.run || this.steps.length === 0 || this.characters.length === 0);
+    disable('sequence-replay', !this.run || this.steps.length === 0 || this.list.length === 0);
     disable('sequence-save', this.steps.length === 0);
     disable('sequence-clear', this.steps.length === 0);
-    disable('step-add', this.characters.length === 0);
-    byId('stage-hint').hidden = this.characters.length > 0 || this.loading > 0;
+    disable('sequence-export', this.steps.length === 0);
+    disable('step-add', this.list.length === 0);
+    byId('stage-hint').hidden = this.list.length > 0 || this.loading > 0;
   }
 
   // ---- requests tab ----------------------------------------------------------------------------------------------------------------
@@ -911,7 +1142,8 @@ export class PlayerApp {
       this.steps = [];
       this.renderSequence();
     });
-    byId('sequence-save').addEventListener('click', () => download('sequence.json', serializeProgram(this.steps), 'application/json'));
+    byId('sequence-export').addEventListener('click', () => this.exportSequence());
+    byId('sequence-save').addEventListener('click',() => download('sequence.json', serializeProgram(this.steps), 'application/json'));
     byId('sequence-load').addEventListener('click', async () => {
       const file = await pickFile('.json,application/json');
       if (!file) return;
@@ -945,12 +1177,39 @@ export class PlayerApp {
     });
   }
 
+  /**
+   * Export as CharacterScript: the sequence becomes a validated program in the Script tab, whose host characters are bound to the loaded
+   * characters the steps name. A sequence that cannot be represented faithfully is refused with the steps that prevent it.
+   */
+  private exportSequence(): void {
+    const result = exportSequence(this.steps);
+    if (!result.ok) {
+      const text = `Not exported: ${result.problems.map((p) => (p.step > 0 ? `step ${p.step}: ${p.message}` : p.message)).join(' ')}`;
+      this.setStatus(text, true);
+      this.note('Script', text, true);
+      return;
+    }
+    const script = this.script;
+    script.loadText(result.source, 'file', 'sequence.charscript');
+    script.validate();
+    for (const row of script.rows) {
+      if (row.kind !== 'host-character') continue;
+      const loaded = this.list.find((c) => c.displayName === row.name && c.origin !== 'script');
+      if (loaded) script.bind(row, loaded.agent);
+    }
+    script.validate();
+    if (result.notes.length > 0) script.setMessage(result.notes.join(' '));
+    this.scriptView.render();
+    this.showTab('script');
+    this.setStatus(`Exported ${this.steps.length} step(s) as CharacterScript${result.notes.length ? ` (${result.notes.length} note(s) on differences in the Script tab)` : ''}.`);
+  }
+
   /** Shows the inputs the chosen action needs and suggests a value from the current selection. */
   private renderStepForm(suggest: boolean): void {
     const characterSelect = byId<HTMLSelectElement>('step-character');
-    setOptions(characterSelect, this.characters.map((c) => [c.displayName, c.displayName] as const), characterSelect.value || this.selected?.displayName || '');
+    setOptions(characterSelect, this.list.map((c) => [c.displayName, c.displayName] as const), characterSelect.value || this.selected?.displayName || '');
     const action = byId<HTMLSelectElement>('step-action').value as StepAction;
-    const loaded = this.characters.find((c) => c.displayName === characterSelect.value);
+    const loaded = this.list.find((c) => c.displayName === characterSelect.value);
     const text = byId<HTMLInputElement>('step-text');
     text.hidden = !needsText(action);
     byId('step-x').hidden = byId('step-y').hidden = !needsPoint(action);
@@ -1017,7 +1276,7 @@ export class PlayerApp {
   private renderSequence(): void {
     this.renderStepForm(false);
     const body = byId('sequence-table').querySelector('tbody')!;
-    const names = this.characters.map((c) => c.displayName);
+    const names = this.list.map((c) => c.displayName);
     body.replaceChildren(...this.steps.map((step, i) => {
       const select = h('select', { 'aria-label': `Character of step ${i + 1}` });
       setOptions(select, [...new Set([...names, step.character])].map((n) => [n, this.byName(n) ? n : `${n} (not loaded)`] as const), step.character);
@@ -1149,7 +1408,7 @@ export class PlayerApp {
 
   private renderEventCharacters(): void {
     const select = byId<HTMLSelectElement>('events-character');
-    setOptions(select, [['', 'All characters'], ...this.characters.map((c) => [c.displayName, c.displayName] as const)], select.value);
+    setOptions(select, [['', 'All characters'], ...this.list.map((c) => [c.displayName, c.displayName] as const)], select.value);
   }
 
   // ---- keyboard, tabs, layout ------------------------------------------------------------------------------------------------------
@@ -1223,6 +1482,8 @@ export class PlayerApp {
     if (name === 'requests') this.renderRequests();
     if (name === 'events') this.rebuildEvents();
     if (name === 'sequence') this.renderSequence();
+    if (name === 'package') this.packageView.render();
+    if (name === 'script') this.scriptView.render();
   }
 
   // ---- general -----------------------------------------------------------------------------------------------------------------------
@@ -1234,6 +1495,7 @@ export class PlayerApp {
     this.renderInspector();
     this.renderEventCharacters();
     this.renderSequence();
+    this.scriptView.render();
     this.updateLive();
   }
 
@@ -1251,8 +1513,15 @@ export class PlayerApp {
     window.clearInterval(this.liveTimer);
     this.run?.stop();
     for (const dispose of this.disposers) dispose();
-    this.host.dispose();
-    this.characters.length = 0;
+    // The script instance ends first (it unloads its characters and stops reading the package), then the package closes; the runtime
+    // disposes the script host and then the browser host (every remaining character, audio and speech).
+    try {
+      this.script.end('player closed');
+      this.packages.close('player closed');
+    } finally {
+      this.runtime.dispose();
+      this.list.length = 0;
+    }
   }
 }
 

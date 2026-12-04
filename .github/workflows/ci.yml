@@ -23,16 +23,32 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # The fixtures must come from the committed submodule revision: no local copies, no uncommitted pointer.
+      - name: Conformance submodule revision
+        shell: bash
+        run: |
+          status="$(git submodule status conformance)"
+          echo "$status"
+          case "$status" in [+-U]*) echo "conformance is not checked out at the committed revision"; exit 1;; esac
+          test -z "$(git -C conformance status --porcelain)"
       - name: Type check
         run: npm run typecheck
       - name: Tests
         run: npm test
-      - name: Conformance (all scenarios and the published digest)
+      # Runtime (430 and the runtime-1.0 baseline of 371), CharacterScript (354) and CharacterPack (259): every fixture and the
+      # published digests.
+      - name: Conformance (all suites and the published digests)
         run: npm run conformance
       - name: Build
         run: npm run build
       - name: Package
         run: npm run pack:check
+      # The packed package installed in independent consumer projects (runtime, CharacterScript, CharacterPack, ScriptPack, TypeScript
+      # declarations and a bundled browser consumer in Chrome).
+      - name: Package consumers
+        run: npm run consumers:check
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
       - name: CharacterPlayer.Web production build
         run: npm run player:build
       # Real-browser tests in the runner's Google Chrome: the SDK, and CharacterPlayer.Web from its static production build. Speech that
@@ -42,3 +58,8 @@ jobs:
         run: npx tsc -p tsconfig.tools.json && npx playwright test
         env:
           PLAYWRIGHT_CHANNEL: chrome
+      - name: Browser tests (Microsoft Edge)
+        if: runner.os == 'Windows'
+        run: npx playwright test --project sdk
+        env:
+          PLAYWRIGHT_CHANNEL: msedge

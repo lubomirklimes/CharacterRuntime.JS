@@ -1,3 +1,4 @@
+import { InvalidArgumentError } from '../acs/errors.js';
 import type { TtsMetadata } from '../acs/model.js';
 import { pcm16Wave, WaveAudio } from '../acs/wave.js';
 import { approximateCues, type SpeechPhoneme, type VisemeCue } from './lipsync.js';
@@ -54,6 +55,53 @@ export interface SpeechContent {
   readonly durationMs?: number;
   readonly words?: readonly SpeechWordMark[];
   readonly mouth?: readonly VisemeCue[];
+}
+
+/**
+ * Encoded audio the portable runtime does not decode: recorded speech from encoded audio with a declared duration (Runtime.md §16.5). The
+ * runtime times the speech by {@link durationMs} only and hands the bytes to the speech output ({@link EncodedAudioOutput}); decoding is
+ * a platform service and its result never changes logical behavior. Immutable: the bytes are copied.
+ *
+ * Media types: `audio/mpeg` (MPEG-1/2 Layer III). WAVE audio is decoded portably instead: speak it as recorded {@link SpeechContent}.
+ */
+export class EncodedAudio {
+  /** The media type of MPEG Layer III audio. */
+  static readonly mpeg = 'audio/mpeg';
+  /** The longest declared duration (the speech duration limit, Runtime.md §19). */
+  static readonly maxDurationMs = 600_000;
+  /** The media type in its canonical lowercase form. */
+  readonly mediaType: string;
+  /** The declared logical duration in milliseconds: the speech's duration on every platform, whatever the decoded length. */
+  readonly durationMs: number;
+  private readonly bytes: Uint8Array;
+
+  /**
+   * @param data The encoded bytes, as stored (copied).
+   * @param mediaType `audio/mpeg` (compared without regard to ASCII case); another type is misuse.
+   * @param durationMs The declared duration, an integer 0 … 600,000 ms; another value is misuse.
+   * @throws InvalidArgumentError for misuse (nothing is created).
+   */
+  constructor(data: Uint8Array | ArrayBuffer, mediaType: string, durationMs: number) {
+    if (!(data instanceof Uint8Array) && !(data instanceof ArrayBuffer)) throw new InvalidArgumentError('Encoded audio data must be a Uint8Array or an ArrayBuffer.');
+    if (typeof mediaType !== 'string' || mediaType.toLowerCase() !== EncodedAudio.mpeg)
+      throw new InvalidArgumentError(`Encoded speech audio must be ${EncodedAudio.mpeg} (WAVE audio is decoded portably: speak it as recorded SpeechContent).`);
+    if (!Number.isInteger(durationMs) || durationMs < 0 || durationMs > EncodedAudio.maxDurationMs)
+      throw new InvalidArgumentError(`The declared duration is an integer of 0 to ${EncodedAudio.maxDurationMs} ms.`);
+    this.bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(data.slice(0));
+    this.mediaType = EncodedAudio.mpeg;
+    this.durationMs = durationMs;
+  }
+  /** The encoded bytes (a shared read-only view: do not modify it; use {@link toArrayBuffer} for APIs that detach or transfer buffers). */
+  get data(): Uint8Array {
+    return this.bytes;
+  }
+  get length(): number {
+    return this.bytes.length;
+  }
+  /** A fresh copy of the bytes (for example for `decodeAudioData`, which detaches the buffer it is given). */
+  toArrayBuffer(): ArrayBuffer {
+    return this.bytes.slice().buffer;
+  }
 }
 
 /** Which voice a session uses and why. A historical SAPI 4 voice is never claimed to be reproduced. */

@@ -4,8 +4,8 @@ import type { Character } from '../acs/model.js';
 import { CharacterStyle } from '../acs/model.js';
 import { checkMouth } from '../acs/mouth.js';
 import type { WaveAudio } from '../acs/wave.js';
-import { IdleBehavior, MoveActivity, SpeakActivity, VisibilityActivity, WaitActivity, type IdleOptions } from './activities.js';
-import { AgentAudio, NULL_OUTPUT, type AudioLimits, type AudioOutput } from './audio.js';
+import { IdleBehavior, MoveActivity, SpeakActivity, TimedWaitActivity, VisibilityActivity, WaitActivity, type IdleOptions } from './activities.js';
+import { AgentAudio, isEncodedAudioOutput, NULL_OUTPUT, type AudioLimits, type AudioOutput } from './audio.js';
 import { BalloonController, balloonStyleFor, type BalloonKind, type BalloonState, type BalloonStyle, type Point } from './balloon.js';
 import { SystemClock, type Clock } from './clock.js';
 import type { AgentEvent, AgentVisibility, AnimationCause, PendingEvent } from './events.js';
@@ -18,7 +18,7 @@ import {
   type RequestRecord, type TraceRecord,
 } from './scheduler.js';
 import type { CharacterSource } from './source.js';
-import { selectVoice, type SpeechContent, type SpeechProvider, type SpeechVoiceDecision } from './speech.js';
+import { EncodedAudio, selectVoice, type SpeechContent, type SpeechProvider, type SpeechVoiceDecision } from './speech.js';
 import { foldCase } from '../acs/binary.js';
 
 /** Balloon pacing and dismissal settings (Runtime.md §14). */
@@ -131,6 +131,8 @@ function playbackAnimations(character: Character): PlaybackAnimation[] {
  * and typed events. It has no timers or threads: a host calls {@link advance} from its render loop and presents {@link currentFrame}.
  */
 export class CharacterAgent {
+  /** The longest timed wait ({@link wait} with a duration), in milliseconds (Runtime.md §4.6). */
+  static readonly maxWaitMs = 600_000;
   readonly id: number;
   readonly name: string;
   readonly clock: Clock;
@@ -215,6 +217,8 @@ export class CharacterAgent {
     this.hasAudioOption = !!(options.speechAudio ?? options.audio);
     this.createSpeechOutput = options.speechAudio ?? options.audio ?? null;
     this.now = this.clock.nowMs;
+    // Idle counts from the agent's creation, not from time 0 (Runtime.md §12).
+    this.scheduler.startIdleReference(this.now);
     this.frame = this.computeFrame();
   }
 
@@ -402,7 +406,21 @@ export class CharacterAgent {
   }
 
   /** Speaks text: synthesized audio when speech is enabled and a provider is set, lip-sync, the speech balloon and the Speaking state. */
-  speak(text: string | SpeechContent, options: SpeakOptions = {}): AgentRequest {
+  speak(text: string | SpeechContent, options?: SpeakOptions): AgentRequest;
+  /**
+   * Speaks recorded speech from encoded audio with a declared duration (Runtime.md §16.5): the speech is timed by
+   * {@link EncodedAudio.durationMs} only (balloon, completion, the held Speaking animation, idle), without word marks; the mouth follows the
+   * spelling approximation, and the encoded audio goes to the speech output ({@link EncodedAudioOutput}). An output that cannot decode or
+   * play it changes nothing logical: the speech is silent and one `speech-audio` runtime error is raised.
+   */
+  speak(text: string, audio: EncodedAudio, options?: SpeakOptions): AgentRequest;
+  speak(text: string | SpeechContent, audioOrOptions?: EncodedAudio | SpeakOptions, maybeOptions?: SpeakOptions): AgentRequest {
+    if (audioOrOptions instanceof EncodedAudio) {
+      requireString(text, 'text');
+      this.checkText(text);
+      return this.speakCore(text, null, maybeOptions ?? {}, 'speech', audioOrOptions);
+    }
+    const options = audioOrOptions ?? {};
     const content = typeof text === 'string' ? null : text;
     const value = typeof text === 'string' ? text : text?.text;
     requireString(value, 'text');
@@ -417,12 +435,12 @@ export class CharacterAgent {
     return this.speakCore(text, null, { interrupt: !!options.interrupt }, 'thought');
   }
 
-  private speakCore(text: string, content: SpeechContent | null, options: SpeakOptions, kind: BalloonKind): AgentRequest {
+  private speakCore(text: string, content: SpeechContent | null, options: SpeakOptions, kind: BalloonKind, encoded: EncodedAudio | null = null): AgentRequest {
     const requestKind: RequestKind = kind === 'thought' ? 'think' : 'speak';
     const name = (kind === 'thought' ? 'Think: ' : 'Speak: ') + (text.length > 40 ? text.substring(0, 40) + '…' : text);
     return this.submit(requestKind, name, (handle) => {
-      const activity = new SpeakActivity(this, handle, text, kind, content, options.balloon ?? this.balloonEnabledValue, this.pacing);
-      if (kind === 'speech' && content === null) activity.startSynthesis(this.usesSpeech() ? this.provider : null, this.decide().voice, this.speechRate);
+      const activity = new SpeakActivity(this, handle, text, kind, content, options.balloon ?? this.balloonEnabledValue, this.pacing, encoded);
+      if (kind === 'speech' && content === null && encoded === null) activity.startSynthesis(this.usesSpeech() ? this.provider : null, this.decide().voice, this.speechRate);
       return {
         kind: requestKind, name, activity, holdUntilActivityDone: true,
         chooseAnimation: (ctx) => {
@@ -435,7 +453,21 @@ export class CharacterAgent {
   }
 
   /** Holds this agent's queue until `request` (of any agent) is terminal. */
-  wait(request: AgentRequest): AgentRequest {
+  wait(request: AgentRequest): AgentRequest;
+  /**
+   * A timed Wait request (Runtime.md §4.6): occupies this agent's queue for `milliseconds` from its start, then completes (kind `wait`, no
+   * animation). `wait(0)` on an empty queue completes inside this call. Like every request it can be cancelled, interrupted, stopped and
+   * paused; the agent does not idle while it waits. Its completion is the asynchronous form (`agent.wait(ms).completion`).
+   * @param milliseconds An integer of 0 … {@link CharacterAgent.maxWaitMs}; another value is misuse (throws, submits nothing).
+   */
+  wait(milliseconds: number, options?: { interrupt?: boolean }): AgentRequest;
+  wait(request: AgentRequest | number, options: { interrupt?: boolean } = {}): AgentRequest {
+    if (typeof request === 'number') {
+      if (!Number.isInteger(request) || request < 0 || request > CharacterAgent.maxWaitMs)
+        throw new InvalidArgumentError(`A timed wait lasts an integer of 0 to ${CharacterAgent.maxWaitMs} ms.`);
+      const ms = request, name = `Wait ${ms} ms`;
+      return this.submit('wait', name, () => ({ kind: 'wait', name, activity: new TimedWaitActivity(ms) }), !!options.interrupt);
+    }
     if (!(request instanceof AgentRequest)) throw new InvalidArgumentError('Wait needs a request handle.');
     const activity = new WaitActivity(request);
     const name = `Wait #${request.id} (${request.agent.name})`;
@@ -542,6 +574,28 @@ export class CharacterAgent {
     this.updateFrame();
     for (const e of ordered) for (const listener of [...this.listeners]) listener(e);
     return ordered;
+  }
+
+  /**
+   * The earliest logical time at which this agent has scheduled work that it has not processed, or null when it has none (Runtime.md §4.7).
+   * Work is the end of the frame being shown (also on exit paths, returns and held animations), the end of the sound-effect clips a
+   * finished animation waits for, a request's activity (a movement's end, a timed wait's end, a speech word, mouth change or end, a speech
+   * whose synthesis finished), the next idle request and the balloon's hide time; and, at the processed time itself, events a call or an
+   * asynchronous completion recorded that only {@link advance} delivers. A paused agent reports only the latter; a disposed agent null.
+   * The result is never before the processed time and equals it only for work that became due without time passing. Read-only: it changes
+   * nothing, so it may be called any number of times.
+   */
+  nextDueTime(): number | null {
+    if (this.disposed) return null;
+    if (this.pending.length > 0 || this.scheduler.pendingEventCount > 0) return this.now;
+    let due = this.scheduler.nextDue();
+    if (!this.paused) {
+      const speech = this.speech?.nextDue() ?? null;
+      if (speech !== null && (due === null || speech < due)) due = speech;
+      const hide = this.balloonController.hideTime;
+      if (hide !== null && (due === null || hide < due)) due = hide;
+    }
+    return due === null ? null : Math.max(due, this.now);
   }
 
   private nowTime(): number {
@@ -735,13 +789,61 @@ export class CharacterAgent {
       this.raise({ type: 'runtime-error', timeMs: start, source: 'speech-audio', message: this.speechAudioStatusValue });
     }
   }
-  /** @internal */
-  stopSpeechAudio(): void {
+  /** @internal Stops the speech voice. A failure is a `speech-audio` runtime error; for encoded speech at most one per speech. */
+  stopSpeechAudio(encoded: SpeakActivity | null = null): void {
     try {
       this.speechOutput?.stop();
     } catch (e) {
-      this.raise({ type: 'runtime-error', timeMs: this.now, source: 'speech-audio', message: (e as Error).message });
+      if (encoded) this.reportEncodedProblem(encoded, this.now, 'stopping the speech audio failed: ' + errorText(e));
+      else this.raise({ type: 'runtime-error', timeMs: this.now, source: 'speech-audio', message: errorText(e) });
     }
+  }
+  /**
+   * @internal Sends encoded speech audio to the speech output at the offset of the logical time. `time` is the logical time of this start
+   * (the speech start or the resume time). Nothing here changes logical behavior: a problem only makes the speech silent and raises at
+   * most one `speech-audio` runtime error per speech.
+   */
+  playEncodedSpeech(speech: SpeakActivity, audio: EncodedAudio, start: number, time: number): void {
+    if (speech.durationMs <= 0) return; // a declared duration of 0 sends nothing and reports nothing
+    let problem: string | null = null;
+    try {
+      this.speechOutput ??= this.createSpeechOutput?.() ?? null;
+      const output = this.speechOutput, offset = Math.max(0, this.now - start);
+      if (!output) problem = 'no speech audio output is configured';
+      else if (offset >= speech.durationMs) problem = `it would start ${Math.round(offset)} ms late, after the end of the speech; skipped`;
+      else if (!isEncodedAudioOutput(output)) problem = `the speech output cannot play encoded ${audio.mediaType} audio`;
+      else {
+        // A report during the call belongs to the call's logical time; a later one (asynchronous decoding or playback) to the time this
+        // agent has processed when it arrives.
+        const call = { inCall: true, immediate: null as string | null };
+        const report = (message: string): void => {
+          const text = typeof message === 'string' && message.length > 0 ? message : 'the speech output reported a problem';
+          if (call.inCall) call.immediate ??= text;
+          else this.reportEncodedProblemLater(speech, text);
+        };
+        output.stop();
+        try {
+          output.playEncoded(audio, offset, report);
+        } finally {
+          call.inCall = false;
+        }
+        problem = call.immediate;
+        if (problem === null) this.speechAudioStatusValue = `Encoded ${audio.mediaType} speech audio sent to the output from ${Math.round(offset)} ms (declared ${audio.durationMs} ms).`;
+      }
+    } catch (e) {
+      problem = errorText(e);
+    }
+    if (problem !== null) this.reportEncodedProblem(speech, time, problem);
+  }
+  private reportEncodedProblem(speech: SpeakActivity, time: number, problem: string): void {
+    this.speechAudioStatusValue = 'Encoded speech audio not played: ' + problem;
+    if (speech.audioProblemReported) return;
+    speech.audioProblemReported = true;
+    this.raise({ type: 'runtime-error', timeMs: time, source: 'speech-audio', message: this.speechAudioStatusValue });
+  }
+  /** A problem the output reported after its play call returned: raised at the processed time, once per speech, while it is presented. */
+  private reportEncodedProblemLater(speech: SpeakActivity, problem: string): void {
+    if (!this.disposed && speech.isPresenting) this.reportEncodedProblem(speech, this.now, problem);
   }
   /** @internal */
   createHandle(kind: RequestKind, name: string, waitTarget: AgentRequest | null): AgentRequest {
@@ -811,6 +913,9 @@ export class CharacterAgent {
   }
 }
 
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
 function requireString(value: unknown, what: string): asserts value is string {
   if (typeof value !== 'string') throw new InvalidArgumentError(`The ${what} must be a string.`);
 }

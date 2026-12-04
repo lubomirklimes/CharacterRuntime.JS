@@ -16,7 +16,12 @@
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["node"],
-    "paths": { "@lubomirklimes/character-runtime/browser": ["../../src/browser/index.ts"] }
+    "paths": {
+      "@lubomirklimes/character-runtime/browser": ["../../src/browser/index.ts"],
+      "@lubomirklimes/character-runtime/script": ["../../src/script/index.ts"],
+      "@lubomirklimes/character-runtime/pack": ["../../src/pack/index.ts"],
+      "@lubomirklimes/character-runtime/scriptpack": ["../../src/scriptpack/index.ts"]
+    }
   },
   "include": ["src", "tests", "vite.config.ts"]
 }

@@ -101,11 +101,25 @@ export class BrowserCharacterHost {
       ...(this.speech?.available ? { speech: this.speech } : {}),
       ...options,
     });
-    this.attach(agent);
+    this.present(this.createView(agent));
     return agent;
   }
 
-  private attach(agent: CharacterAgent): void {
+  /**
+   * Presents an agent that is already on this host's {@link AgentHost} but was not created through {@link add} — for example a character
+   * a `ScriptHost` loaded with `LoadCharacter` (reported by its `onCharacterLoaded`). The agent gets a canvas, a balloon and pointer events
+   * like any other; {@link remove} takes them away again (also after the agent was already unloaded from the agent host). Attaching an agent
+   * twice is harmless.
+   * @throws Error when the host is disposed or the agent is not on this host's agent host.
+   */
+  attach(agent: CharacterAgent): CharacterAgent {
+    if (this.disposed) throw new Error('The host has been disposed.');
+    if (!this.host.agents.includes(agent)) throw new Error('The agent is not on this host\'s agent host.');
+    if (!this.views.has(agent)) this.present(this.createView(agent));
+    return agent;
+  }
+
+  private createView(agent: CharacterAgent): View {
     const element = document.createElement('div');
     element.style.cssText = 'position:absolute;left:0;top:0;will-change:transform;line-height:0;';
     const canvas = document.createElement('canvas');
@@ -122,8 +136,9 @@ export class BrowserCharacterHost {
     const renderer = new CanvasRenderer(agent, canvas, { ...(this.options.pixelRatio ? { pixelRatio: this.options.pixelRatio } : {}), smoothing: this.options.smoothing ?? false });
     const listeners: [string, EventListener][] = POINTER_TYPES.map((type) => [type, (event: Event) => this.pointer(agent, renderer, type, event as MouseEvent)]);
     for (const [type, listener] of listeners) canvas.addEventListener(type, listener);
-    this.views.set(agent, { agent, element, canvas, renderer, balloon, listeners, placed: '', balloonShown: '' });
-    this.present(this.views.get(agent)!);
+    const view: View = { agent, element, canvas, renderer, balloon, listeners, placed: '', balloonShown: '' };
+    this.views.set(agent, view);
+    return view;
   }
 
   private pointer(agent: CharacterAgent, renderer: CanvasRenderer, type: CharacterPointerEvent['type'], event: MouseEvent): void {

@@ -7,7 +7,7 @@ import {
 } from '../../src/index.js';
 import { foldCase } from '../../src/acs/binary.js';
 import { ConformanceError, firstDifference, hash, parse, round, sha256, sha256Text, type Value } from './canonical.js';
-import { ScriptSession } from './script.js';
+import { ScriptSession, type Granularity } from './script.js';
 
 export const PROTOCOL = 'characterruntime-conformance/1';
 export const RESULT_PROTOCOL = 'characterruntime-conformance-result/1';
@@ -28,6 +28,19 @@ export interface FixtureResult {
   readonly difference: string | null;
 }
 
+/** A named, frozen part of the suite (Conformance.md §2.1) and the digests of this run over its groups. */
+export interface BaselineResult {
+  readonly name: string;
+  readonly groups: readonly string[];
+  /** The fixture count and digest the manifest lists for the baseline. */
+  readonly manifestFixtures: number;
+  readonly manifestSuiteSha256: string;
+  readonly suiteSha256: string;
+  readonly expectedSuiteSha256: string;
+  readonly passed: number;
+  readonly total: number;
+}
+
 export interface SuiteResult {
   readonly fixtures: readonly FixtureResult[];
   readonly passed: number;
@@ -35,6 +48,7 @@ export interface SuiteResult {
   readonly suiteSha256: string;
   readonly expectedSuiteSha256: string;
   readonly manifestSuiteSha256: string;
+  readonly baselines: readonly BaselineResult[];
 }
 
 const decoder = new TextDecoder();
@@ -206,7 +220,7 @@ function describeAudio(wave: WaveAudio): Obj {
 }
 
 /** Executes one fixture input and returns its canonical result; expected failures are results, never exceptions. */
-export async function execute(kind: string, input: Obj, readFile: FileReader): Promise<Value> {
+export async function execute(kind: string, input: Obj, readFile: FileReader, granularity: Granularity = 'as-written'): Promise<Value> {
   try {
     switch (kind) {
       case 'parse': return describeCharacter(CharacterSource.fromBytes(inputBytes(input, readFile)));
@@ -256,7 +270,7 @@ export async function execute(kind: string, input: Obj, readFile: FileReader): P
         });
         return { state, values };
       }
-      case 'script': return await new ScriptSession(input, readFile).run();
+      case 'script': return await new ScriptSession(input, readFile, granularity).run();
       default: throw new ConformanceError('fixture-kind', 'Unknown fixture kind: ' + kind);
     }
   } catch (e) {
@@ -264,6 +278,15 @@ export async function execute(kind: string, input: Obj, readFile: FileReader): P
     const code = errorCode(e);
     if (code !== null) return { error: code };
     throw e;
+  }
+}
+
+async function executeOrError(kind: string, input: Obj, readFile: FileReader, granularity: Granularity): Promise<Value> {
+  try {
+    return await execute(kind, input, readFile, granularity);
+  } catch (e) {
+    if (!(e instanceof ConformanceError)) throw e;
+    return { runnerError: e.code };
   }
 }
 
@@ -275,13 +298,7 @@ export async function runFixture(fixtureBytes: Uint8Array, readFile: FileReader)
   const input = map(fixture, 'input');
   if (!input || !('expected' in fixture)) throw new ConformanceError('fixture', `Fixture ${id} is incomplete.`);
   const expected = fixture['expected']!;
-  let actual: Value;
-  try {
-    actual = await execute(kind, input, readFile);
-  } catch (e) {
-    if (!(e instanceof ConformanceError)) throw e;
-    actual = { runnerError: e.code };
-  }
+  const actual = await executeOrError(kind, input, readFile, 'as-written');
   const actualSha256 = hash(actual);
   let difference = firstDifference(expected, actual);
   if (difference === null && hash(expected) !== expectedSha256) difference = '$: expectedSha256 does not match the expected value of the fixture file';
@@ -292,6 +309,74 @@ function digest(lines: { id: string; sha: string }[]): string {
   return sha256Text(lines.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((l) => `${l.id} ${l.sha}\n`).join(''));
 }
 
+/** The variants of the granularity check (see {@link checkGranularity}). */
+export const GRANULARITY_VARIANTS: readonly Granularity[] = ['due', 'step10', 'step70', 'oracle'];
+
+/** One fixture under the granularity check: per variant, the path of the first difference from the reference variant, or null. */
+export interface GranularityResult {
+  readonly id: string;
+  readonly group: string;
+  readonly differences: Readonly<Record<string, string | null>>;
+}
+
+/**
+ * The part of a script result compared across granularities (the projection of Conformance.md §13.6): `requests`, `final`, `end`,
+ * `calls` (the time lists of `runDue` record the stepping itself and are left out) and, per agent, its `events` and, with `audio`, its
+ * `audio` subsequence. `frames` and `images` are samples of the host ticks and are excluded.
+ */
+function projection(result: Value, audio: boolean): Value {
+  if (result === null || typeof result !== 'object' || Array.isArray(result) || !('events' in result)) return result;
+  const perAgent = (items: Value) => {
+    const by: Obj = {};
+    for (const item of items as Obj[]) ((by[item['agent'] as string] ??= []) as Value[]).push(item);
+    return by;
+  };
+  const calls = (result['calls'] as Obj[]).map((c) => (c['op'] === 'runDue' ? { ...c, result: null } : c));
+  const p: Obj = { requests: result['requests']!, final: result['final']!, end: result['end']!, calls, events: perAgent(result['events']!) };
+  if (audio) p['audio'] = perAgent(result['audio']!);
+  return p;
+}
+
+/**
+ * Runs a `script` fixture in other advancement granularities. `due` (stepping only to `nextDueTime()`) is compared with `oracle` (1 ms
+ * stepping) including the audio sent: Runtime.md §4.7 requires them to be identical. `step10`, `step70` and `oracle` are compared with the
+ * as-written run without audio: the effect cue of an advance, audio offsets and late-start skips depend on the host ticks by design
+ * (Runtime.md §9), so only the logical events, requests and state are expected to agree; the remaining tick-dependent rules (a cross-agent
+ * wait seen one tick later, §4.4; the per-update step limit, §19) make those comparisons informative rather than normative. Returns null
+ * for fixtures of another kind.
+ */
+export async function checkGranularity(fixtureBytes: Uint8Array, readFile: FileReader, variants: readonly Granularity[] = GRANULARITY_VARIANTS):
+  Promise<GranularityResult | null> {
+  const fixture = parse(decoder.decode(fixtureBytes)) as Obj;
+  const id = text(fixture, 'id'), group = text(fixture, 'group'), kind = text(fixture, 'kind');
+  const input = map(fixture, 'input');
+  if (kind !== 'script' || !input) return null;
+  const raw = new Map<Granularity, Value>();
+  const run = async (g: Granularity) => {
+    if (!raw.has(g)) raw.set(g, await executeOrError(kind, input, readFile, g));
+    return raw.get(g)!;
+  };
+  const differences: Record<string, string | null> = {};
+  for (const v of variants) {
+    const exact = v === 'due';
+    const reference = await run(exact ? 'oracle' : 'as-written'), actual = await run(v);
+    differences[v] = firstDifference(projection(reference, exact), projection(actual, exact));
+  }
+  return { id, group, differences };
+}
+
+/** Runs {@link checkGranularity} over the script fixtures of the manifest (optionally filtered by id). */
+export async function checkSuiteGranularity(readFile: FileReader, filter?: (id: string) => boolean, variants?: readonly Granularity[]): Promise<GranularityResult[]> {
+  const manifest = parse(decoder.decode(readFile('manifest.json'))) as Obj;
+  const results: GranularityResult[] = [];
+  for (const entry of list(manifest, 'fixtures') as Obj[]) {
+    if (filter && !filter(text(entry, 'id'))) continue;
+    const r = await checkGranularity(readFile(text(entry, 'file')), readFile, variants);
+    if (r) results.push(r);
+  }
+  return results;
+}
+
 /** Runs every fixture of the manifest (optionally filtered by id). */
 export async function runSuite(readFile: FileReader, filter?: (id: string) => boolean): Promise<SuiteResult> {
   const manifest = parse(decoder.decode(readFile('manifest.json'))) as Obj;
@@ -300,6 +385,21 @@ export async function runSuite(readFile: FileReader, filter?: (id: string) => bo
   const manifestSuiteSha256 = text(manifest, 'suiteSha256');
   if (digest(entries.map((f) => ({ id: text(f, 'id'), sha: text(f, 'sha256') }))) !== manifestSuiteSha256)
     throw new ConformanceError('manifest', "The manifest's suiteSha256 does not match its fixture list.");
+  // Baselines (Conformance.md §2.1): their count and digest over the fixtures of their groups must match the manifest.
+  const groupOf = new Map<string, string>();
+  for (const entry of entries) groupOf.set(text(entry, 'id'), text(parse(decoder.decode(readFile(text(entry, 'file')))) as Obj, 'group'));
+  const baselineSpecs = listOrEmpty(manifest, 'baselines').map((value) => {
+    const b = value as Obj;
+    const groups = list(b, 'groups').map((g) => {
+      if (typeof g !== 'string') throw new ConformanceError('manifest', 'A baseline group is a name.');
+      return g;
+    });
+    const spec = { name: text(b, 'name'), groups, fixtures: int(b, 'fixtures'), suiteSha256: text(b, 'suiteSha256') };
+    const members = entries.filter((e) => groups.includes(groupOf.get(text(e, 'id'))!));
+    if (members.length !== spec.fixtures || digest(members.map((f) => ({ id: text(f, 'id'), sha: text(f, 'sha256') }))) !== spec.suiteSha256)
+      throw new ConformanceError('manifest', `The manifest's baseline ${spec.name} does not match its fixtures.`);
+    return spec;
+  });
   for (const input of list(manifest, 'inputs') as Obj[]) {
     const bytes = base64(decoder.decode(readFile(text(input, 'file'))));
     if (sha256(bytes) !== text(input, 'sha256') || bytes.length !== int(input, 'length')) throw new ConformanceError('input-hash', `Input ${text(input, 'name')} does not match the manifest.`);
@@ -314,11 +414,20 @@ export async function runSuite(readFile: FileReader, filter?: (id: string) => bo
     fixtures.push(result);
   }
   const passed = fixtures.filter((f) => f.pass).length;
+  const baselines = baselineSpecs.map((b): BaselineResult => {
+    const members = fixtures.filter((f) => b.groups.includes(f.group));
+    return {
+      name: b.name, groups: b.groups, manifestFixtures: b.fixtures, manifestSuiteSha256: b.suiteSha256,
+      suiteSha256: digest(members.map((f) => ({ id: f.id, sha: f.sha256 }))),
+      expectedSuiteSha256: digest(members.map((f) => ({ id: f.id, sha: f.expectedSha256 }))),
+      passed: members.filter((f) => f.pass).length, total: members.length,
+    };
+  });
   return {
     fixtures, passed, failed: fixtures.length - passed,
     suiteSha256: digest(fixtures.map((f) => ({ id: f.id, sha: f.sha256 }))),
     expectedSuiteSha256: digest(fixtures.map((f) => ({ id: f.id, sha: f.expectedSha256 }))),
-    manifestSuiteSha256,
+    manifestSuiteSha256, baselines,
   };
 }
 
@@ -332,7 +441,11 @@ export function resultDocument(result: SuiteResult, platform: string, full = fal
   }
   return {
     format: RESULT_PROTOCOL, implementation: IMPLEMENTATION, platform, total: result.fixtures.length, passed: result.passed, failed: result.failed,
-    suiteSha256: result.suiteSha256, expectedSuiteSha256: result.expectedSuiteSha256, groups,
+    suiteSha256: result.suiteSha256, expectedSuiteSha256: result.expectedSuiteSha256,
+    baselines: Object.fromEntries(result.baselines.map((b) => [b.name, {
+      suiteSha256: b.suiteSha256, expectedSuiteSha256: b.expectedSuiteSha256, passed: b.passed, total: b.total,
+    }])),
+    groups,
     fixtures: [...result.fixtures].sort((a, b) => (a.id < b.id ? -1 : 1)).map((f) => {
       const o: Obj = { id: f.id, pass: f.pass, sha256: f.sha256 };
       if (!f.pass) {

@@ -57,7 +57,8 @@ input[type=range] { accent-color: var(--accent); min-width: 0; }
 .chip.off { color: var(--warn); border-color: #e9d39f; }
 
 /* Layout */
-.layout { display: grid; grid-template-columns: 230px minmax(0, 1fr) 320px; min-height: 0; }
+/* Explicit rows: the hidden URL bar is no grid item, which would otherwise move the layout into its auto row. */
+.layout { grid-row: 3; display: grid; grid-template-columns: 230px minmax(0, 1fr) 320px; min-height: 0; }
 .pane { min-height: 0; overflow: auto; background: var(--panel); }
 .pane.left { display: flex; flex-direction: column; padding: 4px 6px 6px; border-right: 1px solid var(--line); overflow: hidden; }
 .pane.right { padding: 4px 6px 6px; border-left: 1px solid var(--line); }
@@ -153,7 +154,7 @@ summary { cursor: pointer; font-weight: 600; color: var(--accent-strong); paddin
 .subhead { color: var(--muted); font-weight: 600; margin-top: 6px; }
 
 /* Status bar */
-.statusbar { display: flex; align-items: center; gap: 8px; padding: 3px 8px; background: var(--head); border-top: 1px solid var(--line); min-height: 24px; }
+.statusbar { grid-row: 4; display: flex; align-items: center; gap: 8px; padding: 3px 8px; background: var(--head); border-top: 1px solid var(--line); min-height: 24px; }
 #status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 #status.error { color: var(--danger); }
 
@@ -163,3 +164,64 @@ summary { cursor: pointer; font-weight: 600; color: var(--accent-strong); paddin
   .toolbar button, .toolbar .btn { padding: 0 7px; }
 }
 #events-categories-count { margin-left: 4px; color: var(--muted); }
+
+/* ---- Package tab ---- */
+/* Package tab */
+.package-empty { padding: 6px 8px; }
+.package-name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent-strong); }
+.chip.bad { color: var(--danger); border-color: #e7b9b9; }
+.package-body { overflow: auto; min-height: 0; padding: 4px 6px 6px; }
+.package-summary { grid-template-columns: 96px minmax(0, 1fr); margin: 0 0 4px; }
+.package-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 10px; align-items: start; }
+.package-list { min-width: 0; overflow-x: auto; }
+/* Long ids are cut with an ellipsis (the full text is the cell's tooltip) so a list never overlaps its neighbour. */
+.package-list .grid td { max-width: 180px; }
+.package-list .subhead { margin-top: 4px; margin-bottom: 2px; }
+.package-list table.grid { border: 1px solid var(--line-soft); }
+.package-list .grid td.actions { width: 1%; }
+.package-diagnostics li { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; user-select: text; }
+.package-diagnostics .code { font-family: var(--mono); font-size: 11.5px; }
+.package-diagnostics li.severity-error .code { color: var(--danger); }
+.package-diagnostics li.severity-warning .code { color: var(--warn); }
+
+/* ---- Script tab ---- */
+/* Script tab */
+.script-panel { grid-template-rows: auto minmax(0, 1fr); }
+.script-bar .script-new { width: 74px; }
+.script-bar button.primary:disabled { background: #fbfcfd; border-color: var(--line); color: #a3b0bd; }
+.script-bar .script-time, .script-bar .script-caret { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.script-status { white-space: nowrap; }
+.script-status.status-valid, .script-status.status-completed { color: var(--ok); border-color: #b7dcc0; }
+.script-status.status-running, .script-status.status-pausing { color: var(--accent); border-color: #a9c8ea; font-weight: 600; }
+.script-status.status-paused, .script-status.status-idle, .script-status.status-cancelled { color: var(--warn); border-color: #e9d39f; }
+.script-status.status-invalid, .script-status.status-failed { color: var(--danger); border-color: #e7b9b9; }
+.script-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 34%); min-height: 0; }
+.script-main { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; }
+.script-info { padding: 2px 6px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line-soft); }
+.script-info .warn { color: var(--warn); }
+.script-info .bad { color: var(--danger); }
+.script-editor {
+  height: 100%; min-height: 0; margin: 0; border: none; border-radius: 0; resize: none; padding: 4px 6px;
+  font-family: var(--mono); font-size: 12px; line-height: 16px; white-space: pre; overflow: auto; tab-size: 4;
+}
+.script-side { display: flex; flex-direction: column; min-height: 0; overflow: auto; padding: 2px 6px 6px; border-left: 1px solid var(--line); background: var(--panel); }
+.script-head { font-weight: 600; color: var(--accent-strong); margin: 6px 1px 3px; flex: none; }
+.script-head:first-child { margin-top: 2px; }
+.script-bindings { flex: none; background: #fff; border: 1px solid var(--line-soft); }
+.script-bindings .hint { padding: 2px 6px; margin: 0; }
+.script-bindings td select { width: 100%; max-width: 220px; min-width: 96px; }
+/* A long name is cut (its tooltip has it) so the character choice stays readable. */
+.script-bindings td:nth-child(2) { max-width: 120px; }
+.script-bindings tr.missing td:nth-child(2) { color: var(--danger); font-weight: 600; }
+.script-bindings tr.missing select { border-color: var(--danger); }
+.script-diagnostics { flex: 0 0 auto; max-height: 40%; }
+.script-diagnostics li { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; cursor: pointer; user-select: text; }
+.script-diagnostics .code { font-family: var(--mono); font-size: 11.5px; }
+.script-diagnostics li.severity-error .code { color: var(--danger); }
+.script-diagnostics li.severity-warning .code { color: var(--warn); }
+.script-events { flex: 1 1 80px; min-height: 60px; overflow: auto; background: #fff; border: 1px solid var(--line); font-family: var(--mono); font-size: 11.5px; }
+.script-events .row { padding: 1px 6px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.script-events .time { color: var(--muted); display: inline-block; min-width: 56px; text-align: right; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.script-events .type { margin-right: 4px; }
+.script-events .line { color: var(--muted); margin-right: 4px; }
+.script-events .type-script-error .type, .script-events .type-script-error .detail { color: var(--danger); }

@@ -3,6 +3,6 @@
 export * from '../index.js';
 export { AnimationFrameClock } from './animation-frame-clock.js';
 export { CanvasRenderer, type CanvasRendererOptions } from './canvas-renderer.js';
-export { WebAudioEngine, type WebAudioOptions, type WebAudioState } from './web-audio.js';
+export { WebAudioEngine, type WebAudioOptions, type WebAudioState, type WebAudioVoice } from './web-audio.js';
 export { WebSpeechProvider, type WebSpeechOptions, type WebSpeechOutcome, type WebSpeechStatistics, type WebSpeechTiming } from './web-speech.js';
 export { BrowserCharacterHost, type BrowserHostOptions, type CharacterPointerEvent } from './host.js';

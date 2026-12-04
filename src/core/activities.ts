@@ -5,7 +5,7 @@ import type { CharacterAgent } from './agent.js';
 import { buildLipSync, MouthTimeline, type LipSyncSource } from './lipsync.js';
 import type { AgentRequest } from './request.js';
 import type { RequestActivity, RequestEndReason, RequestPlan, RequestStatus, IdleSource } from './scheduler.js';
-import type { SpeechAudio, SpeechContent, SpeechProvider, SpeechVoice } from './speech.js';
+import type { EncodedAudio, SpeechAudio, SpeechContent, SpeechProvider, SpeechVoice } from './speech.js';
 import { pacedSpeech, type PacingOptions } from './text.js';
 
 /** @internal Show/Hide: Showing/Hiding while the state animation plays, then Visible/Hidden. */
@@ -65,6 +65,9 @@ export class VisibilityActivity implements RequestActivity {
   poll(): number | null {
     return this.began ? this.beganAt : null;
   }
+  nextDue(): number | null {
+    return this.began ? this.beganAt : null;
+  }
   end(time: number, status: RequestStatus): void {
     if (!this.began) return;
     // Cancelled or failed after it began: a Show leaves the character visible, and a Hide did not happen.
@@ -116,6 +119,10 @@ export class MoveActivity implements RequestActivity {
   poll(now: number): number | null {
     return this.began && this.start + this.duration <= now ? this.start + this.duration : null;
   }
+  /** The end of the movement (the only time it emits an event). */
+  nextDue(): number | null {
+    return this.began && !this.ended ? this.start + this.duration : null;
+  }
   shift(delta: number): void {
     this.start += delta;
   }
@@ -143,10 +150,40 @@ export class WaitActivity implements RequestActivity {
     const at = Math.max(Math.max(this.beganAt, end), Math.min(floor, now));
     return at <= now ? at : null;
   }
+  /**
+   * Known once the target is terminal (the later of its end and this wait's start; the agent raises it to the time it already processed);
+   * unknown while the target runs: its own agent's schedule covers that.
+   */
+  nextDue(): number | null {
+    const end = this.target.endedAtMs;
+    return end === null ? null : Math.max(this.beganAt, end);
+  }
   end(): void {}
   shift(delta: number): void {
     this.beganAt += delta;
   }
+}
+
+/**
+ * @internal Timed Wait (Runtime.md §4.6): holds the queue for a whole number of milliseconds from the request's start, then completes.
+ * It has no animation; a pause moves its end by the paused duration.
+ */
+export class TimedWaitActivity implements RequestActivity {
+  private endAt: number | null = null;
+  constructor(private readonly milliseconds: number) {}
+  begin(time: number): void {
+    this.endAt = time + this.milliseconds;
+  }
+  poll(now: number): number | null {
+    return this.endAt !== null && this.endAt <= now ? this.endAt : null;
+  }
+  nextDue(): number | null {
+    return this.endAt;
+  }
+  shift(delta: number): void {
+    if (this.endAt !== null) this.endAt += delta;
+  }
+  end(): void {}
 }
 
 type Synthesis = { state: 'pending' } | { state: 'done'; value: SpeechAudio } | { state: 'failed'; error: unknown };
@@ -169,12 +206,20 @@ export class SpeakActivity implements RequestActivity {
   private wordIndex = 0;
   private nextCue = 0;
   private cueTimes: number[] = [];
+  private cueShapes: (number | null)[] = [];
   private lastMouth: number | null = null;
+  /** A `speech-audio` runtime error was raised for this speech's encoded audio (at most one per speech). */
+  audioProblemReported = false;
 
   constructor(private readonly agent: CharacterAgent, private readonly handle: AgentRequest, private readonly text: string, private readonly kind: BalloonKind,
-    content: SpeechContent | null, private readonly showBalloon: boolean, private readonly pacing: PacingOptions & { hideDelayMs: number }) {
-    this.recorded = content !== null;
-    if (content) {
+    content: SpeechContent | null, private readonly showBalloon: boolean, private readonly pacing: PacingOptions & { hideDelayMs: number },
+    private readonly encoded: EncodedAudio | null = null) {
+    this.recorded = content !== null || encoded !== null;
+    if (encoded) {
+      // Recorded speech from encoded audio: timed by the declared duration only, without word marks or cues (approximate lip-sync). The
+      // audio itself is a platform service.
+      this.ready = { audio: null, durationMs: encoded.durationMs, words: [], visemes: [], phonemes: [], voice: null, note: `Recorded speech from encoded ${encoded.mediaType} audio (declared duration).` };
+    } else if (content) {
       const paced = pacedSpeech(text, pacing);
       const duration = content.durationMs ?? content.audio?.durationMs ?? paced.durationMs;
       this.ready = { audio: content.audio ?? null, durationMs: duration, words: content.words ?? (content.audio ? [] : paced.words), visemes: content.mouth ?? [], phonemes: [], voice: null, note: 'Recorded speech.' };
@@ -183,7 +228,18 @@ export class SpeakActivity implements RequestActivity {
   }
 
   private progress(p: 'synthesizing' | 'ready' | 'speaking' | 'ended'): void {
-    this.handle.setSpeech(p, this.ready ? this.ready.audio !== null : null, this.ready?.durationMs ?? null, this.ready?.note ?? null);
+    this.handle.setSpeech(p, this.ready ? this.hasAudio : null, this.ready?.durationMs ?? null, this.ready?.note ?? null);
+  }
+  private get hasAudio(): boolean {
+    return !!this.ready?.audio || this.encoded !== null;
+  }
+  /** The speech duration once it started (the declared duration for encoded audio, capped as every speech). */
+  get durationMs(): number {
+    return this.duration;
+  }
+  /** The speech is being presented (started and neither stopped nor finished). */
+  get isPresenting(): boolean {
+    return this.started && !this.ended && !this.speechDone;
   }
   private silent(reason: string): SpeechAudio {
     const p = pacedSpeech(this.text, this.pacing);
@@ -242,6 +298,7 @@ export class SpeakActivity implements RequestActivity {
     const { cues, source } = this.kind === 'thought' ? { cues: [], source: 'none' as const } : buildLipSync(speech, this.text, this.recorded);
     this.mouth.load(cues);
     this.cueTimes = [...new Set(cues.map((c) => c.timeMs))];
+    this.cueShapes = this.cueTimes.map((c) => this.mouth.at(c));
     this.lipSource = source;
     const note = speech.note ?? '';
     this.agent.raise({ type: 'speech-started', timeMs: time, requestId: this.handle.id, text: this.text, voice: speech.voice?.name ?? null, lipSync: source, durationMs: this.duration, note });
@@ -250,7 +307,8 @@ export class SpeakActivity implements RequestActivity {
       this.agent.balloonController.show(time, this.handle.id, this.kind, this.text, style, this.agent.anchor, !style.autoPace);
     }
     this.progress('speaking');
-    if (speech.audio) this.agent.playSpeech(speech.audio, time);
+    if (this.encoded) this.agent.playEncodedSpeech(this, this.encoded, time, time);
+    else if (speech.audio) this.agent.playSpeech(speech.audio, time);
     else if (this.kind === 'speech') this.agent.reportNoSpeechAudio(time, this.handle.id, note);
   }
 
@@ -279,7 +337,7 @@ export class SpeakActivity implements RequestActivity {
     if (this.kind === 'speech') {
       while (this.nextCue < this.cueTimes.length && this.start + this.cueTimes[this.nextCue]! <= until) {
         const at = this.start + this.cueTimes[this.nextCue++]!;
-        const shape = this.mouth.at(at - this.start);
+        const shape = this.shapeAt(at);
         if (shape !== this.lastMouth) {
           this.lastMouth = shape;
           this.agent.raise({ type: 'mouth', timeMs: at, requestId: this.handle.id, shape });
@@ -293,7 +351,9 @@ export class SpeakActivity implements RequestActivity {
     if (this.speechDone) return;
     this.speechDone = true;
     this.progress('ended');
-    if (this.ready?.audio && !completed) this.agent.stopSpeechAudio();
+    // Encoded audio is also stopped at a completed end: its decoded length may exceed the declared duration.
+    if (this.encoded) this.agent.stopSpeechAudio(this);
+    else if (this.ready?.audio && !completed) this.agent.stopSpeechAudio();
     if (this.kind === 'speech' && this.lastMouth !== null) {
       this.lastMouth = null;
       this.agent.raise({ type: 'mouth', timeMs: time, requestId: this.handle.id, shape: null });
@@ -303,18 +363,56 @@ export class SpeakActivity implements RequestActivity {
   }
 
   mouthAt(now: number): number | null {
-    return this.started && !this.ended && !this.speechDone && this.kind === 'speech' && now >= this.start && now < this.start + this.duration ? this.mouth.at(now - this.start) : null;
+    return this.started && !this.ended && !this.speechDone && this.kind === 'speech' && now >= this.start && now < this.start + this.duration ? this.shapeAt(now) : null;
+  }
+  /**
+   * The shape of the last cue whose logical time (start + offset) is not after `time`. Cue times are compared as logical times, exactly as
+   * `tick` and `nextDue` reach them; subtracting the start again could round below the offset (Runtime.md §15.3).
+   */
+  private shapeAt(time: number): number | null {
+    let lo = 0, hi = this.cueTimes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.start + this.cueTimes[mid]! <= time) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === 0 ? null : this.cueShapes[lo - 1]!;
   }
   /** The presented speech. */
   state(now: number): { requestId: number; text: string; startedAtMs: number; durationMs: number; voice: string | null; lipSync: LipSyncSource; mouth: number | null; hasAudio: boolean } {
-    return { requestId: this.handle.id, text: this.text, startedAtMs: this.start, durationMs: this.duration, voice: this.ready?.voice?.name ?? null, lipSync: this.lipSource, mouth: this.mouthAt(now), hasAudio: !!this.ready?.audio };
+    return { requestId: this.handle.id, text: this.text, startedAtMs: this.start, durationMs: this.duration, voice: this.ready?.voice?.name ?? null, lipSync: this.lipSource, mouth: this.mouthAt(now), hasAudio: this.hasAudio };
   }
   pause(): void {
-    if (this.started && !this.ended && !this.speechDone) this.agent.stopSpeechAudio();
+    if (this.started && !this.ended && !this.speechDone) this.agent.stopSpeechAudio(this.encoded ? this : null);
   }
   resume(time: number): void {
+    if (!this.started || this.ended || this.speechDone || time - this.start >= this.duration) return;
     const audio: WaveAudio | null | undefined = this.ready?.audio;
-    if (this.started && !this.ended && !this.speechDone && audio && time - this.start < this.duration) this.agent.playSpeech(audio, this.start);
+    if (this.encoded) this.agent.playEncodedSpeech(this, this.encoded, this.start, time);
+    else if (audio) this.agent.playSpeech(audio, this.start);
+  }
+  /**
+   * The next word, mouth change or end of the speech; for a speech waiting for its synthesis, its start once the provider has finished
+   * (unknown before: the provider is outside logical time). Read-only.
+   */
+  nextDue(): number | null {
+    if (!this.began || this.ended) return null;
+    if (!this.started) return this.ready !== null || (this.synthesis !== null && this.synthesis.state !== 'pending') ? this.beganAt : null;
+    if (this.speechDone) return null;
+    let due = this.start + this.duration;
+    const words = this.ready!.words;
+    if (this.wordIndex < words.length) due = Math.min(due, this.start + words[this.wordIndex]!.offsetMs);
+    if (this.kind === 'speech') {
+      // The first cue that changes the shape, as `tick` evaluates it.
+      for (let j = this.nextCue; j < this.cueTimes.length && this.start + this.cueTimes[j]! < due; j++) {
+        const at = this.start + this.cueTimes[j]!;
+        if (this.shapeAt(at) !== this.lastMouth) {
+          due = at;
+          break;
+        }
+      }
+    }
+    return due;
   }
   shift(delta: number): void {
     this.beganAt += delta;
@@ -388,7 +486,7 @@ export class IdleBehavior implements IdleSource {
     if (!this.enabled || this.agent.visibility !== 'visible') return null;
     if (this.levelIndex < 0) this.levelIndex = this.first();
     if (this.levelIndex < 0) return null;
-    const due = Math.max(idleSince, this.lastActivity) + (this.lastWasIdle ? this.intervalMs : this.firstDelayMs);
+    const due = this.dueAfter(idleSince);
     if (due > now) return null;
     const key = this.agent.stateKey(IDLE_STATES[this.levelIndex]!)!;
     const handle = this.agent.createHandle('idle', key, null);
@@ -396,6 +494,13 @@ export class IdleBehavior implements IdleSource {
       due,
       plan: { kind: 'idle', name: key, stateName: key, tag: handle, interruptible: true, chooseAnimation: () => this.agent.chooseState(key), activity: new IdleCounter(this) },
     };
+  }
+  /** The due time `next` uses, without its side effects. */
+  due(idleSince: number): number | null {
+    return this.enabled && this.agent.visibility === 'visible' && (this.levelIndex >= 0 || this.first() >= 0) ? this.dueAfter(idleSince) : null;
+  }
+  private dueAfter(idleSince: number): number {
+    return Math.max(idleSince, this.lastActivity) + (this.lastWasIdle ? this.intervalMs : this.firstDelayMs);
   }
   activity(time: number): void {
     this.lastActivity = Math.max(this.lastActivity, time);
@@ -430,6 +535,9 @@ class IdleCounter implements RequestActivity {
     this.began = time;
   }
   poll(): number | null {
+    return this.began;
+  }
+  nextDue(): number | null {
     return this.began;
   }
   end(time: number, status: RequestStatus): void {

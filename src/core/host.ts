@@ -56,6 +56,20 @@ export class AgentHost {
     return all;
   }
 
+  /**
+   * The earliest {@link CharacterAgent.nextDueTime} of this host's agents, or null when none has scheduled work (Runtime.md §4.7). A host
+   * that sleeps until this time (or until a call or an asynchronous completion) misses no work.
+   */
+  nextDueTime(): number | null {
+    if (this.disposed) return null;
+    let due: number | null = null;
+    for (const agent of this.list) {
+      const t = agent.nextDueTime();
+      if (t !== null && (due === null || t < due)) due = t;
+    }
+    return due;
+  }
+
   /** With a manual clock: advances in steps until `done()` holds or `maxMs` passed. */
   runUntil(done: () => boolean, stepMs = 10, maxMs = 600_000): void {
     const clock = this.clock;

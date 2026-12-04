@@ -1,12 +1,12 @@
 // Script fixtures (Conformance.md §6): runs a command script against real agents on one host with a manual clock and records the
 // canonical trace.
 import {
-  AgentHost, CharacterAgent, CharacterSource, DisposedError, InvalidArgumentError, ManualClock, ScriptedRandom, WaveAudio, ALL_REQUEST_KINDS,
-  type AgentEvent, type AgentOptions, type AgentRequest, type AudioOutput, type RequestKind, type SpeechAudio, type SpeechProvider,
-  type SpeechSynthesisRequest, type SpeechVoice, type StopKinds,
+  AgentHost, CharacterAgent, CharacterSource, DisposedError, EncodedAudio, InvalidArgumentError, ManualClock, ScriptedRandom, WaveAudio,
+  ALL_REQUEST_KINDS, type AgentEvent, type AgentOptions, type AgentRequest, type EncodedAudioOutput, type RequestKind, type SpeechAudio,
+  type SpeechProvider, type SpeechSynthesisRequest, type SpeechVoice, type StopKinds,
 } from '../../src/index.js';
 import { ConformanceError, milli, serialize, sha256, type Value } from './canonical.js';
-import { flag, flagOrNull, inputBytes, int, list, listOrEmpty, map, pcmHash, text, textOrNull, errorCode, type FileReader } from './runner.js';
+import { base64, flag, flagOrNull, inputBytes, int, list, listOrEmpty, map, pcmHash, text, textOrNull, errorCode, type FileReader } from './runner.js';
 
 type Obj = { [key: string]: Value };
 
@@ -25,16 +25,25 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/**
+ * How the steps that move the clock are executed. `as-written` follows the fixture; the other modes re-express every clock movement
+ * (`advance`, `run`, `runUntilIdle`, `runDue`) from its start S to its end E as host advances at: the host's due times (`due`), steps of
+ * 10 or 70 ms (`step10`, `step70`), or every millisecond (`oracle`, the reference of Runtime.md §4.7), each ending exactly at E.
+ */
+export type Granularity = 'as-written' | 'due' | 'step10' | 'step70' | 'oracle';
+
 export class ScriptSession {
   private readonly clock = new ManualClock();
   private readonly slots: Slot[] = [];
+  private readonly later: { at: number; input: Obj }[] = [];
+  private readonly encodedBehavior = new Map<EncodedAudio, { behavior: string; decodedMs: number }>();
   private readonly events: Value[] = [];
   private readonly frames: Value[] = [];
   private readonly audio: Value[] = [];
   private readonly calls: Value[] = [];
   private readonly images: Obj = {};
 
-  constructor(private readonly input: Obj, private readonly readFile: FileReader) {}
+  constructor(private readonly input: Obj, private readonly readFile: FileReader, private readonly granularity: Granularity = 'as-written') {}
 
   get nowMs(): number {
     return this.clock.nowMs;
@@ -43,12 +52,21 @@ export class ScriptSession {
   async run(): Promise<Value> {
     const host = new AgentHost(this.clock);
     try {
-      for (const a of list(this.input, 'agents') as Obj[]) this.slots.push(this.load(host, a));
+      let previous = 0, first = true;
+      for (const a of list(this.input, 'agents') as Obj[]) {
+        const at = int(a, 'at', 0);
+        if (!Number.isInteger(at) || at < previous || (first && at !== 0)) throw new ConformanceError('fixture', 'Agent creation times start at 0 and do not decrease.');
+        if (at === 0) this.slots.push(this.load(host, a));
+        else this.later.push({ at, input: a });
+        previous = at;
+        first = false;
+      }
       const steps = list(this.input, 'steps') as Obj[];
       for (let i = 0; i < steps.length; i++) {
         this.step(host, i, steps[i]!);
         if (steps[i]!['op'] === 'speechReady') await settle();
       }
+      if (this.later.length > 0) throw new ConformanceError('fixture', "The script never reaches an agent's creation time.");
       for (const slot of this.slots) if (Object.keys(slot.images).length > 0) this.images[slot.id] = slot.images;
       const final: Obj = {};
       for (const slot of this.slots) final[slot.id] = this.final(slot);
@@ -113,31 +131,126 @@ export class ScriptSession {
     return request;
   }
 
+  /** Moves the clock to `target`; an agent whose creation time is passed is created at exactly that time on the way (no host advance). */
+  private moveClock(host: AgentHost, target: number): void {
+    while (this.later.length > 0 && this.later[0]!.at <= target) {
+      const next = this.later.shift()!;
+      this.clock.set(Math.max(this.clock.nowMs, next.at));
+      this.slots.push(this.load(host, next.input));
+    }
+    this.clock.set(target);
+  }
+
+  private get busy(): boolean {
+    return this.slots.some((s) => !s.unloaded && (s.agent.activeRequest !== null || s.agent.queuedRequests.length > 0));
+  }
+
+  /** A host advance at `target` (moving the clock there first). */
+  private advanceTo(host: AgentHost, target: number): void {
+    this.moveClock(host, target);
+    this.tick(host);
+  }
+
+  /**
+   * Moves the clock from its time to `end` in another granularity, with at least one host advance. `step10`/`step70`: fixed host ticks,
+   * the last one exactly at `end`. `due`: the `runDue` algorithm. `oracle`: the same algorithm with every due time later than the
+   * processed time T replaced by T + 1 ms, so the clock moves one millisecond at a time without relying on R2; work due at T is processed
+   * at T (Conformance.md §13.6, Runtime.md §4.7).
+   */
+  private regranulate(host: AgentHost, end: number): void {
+    if (this.granularity === 'due' || this.granularity === 'oracle') {
+      if (this.runDue(host, end, this.granularity === 'oracle').length === 0) this.advanceTo(host, this.clock.nowMs);
+      return;
+    }
+    const size = this.granularity === 'step10' ? 10 : 70;
+    if (this.clock.nowMs >= end) this.advanceTo(host, this.clock.nowMs);
+    while (this.clock.nowMs < end) this.advanceTo(host, Math.min(this.clock.nowMs + size, end));
+  }
+
+  /**
+   * The `runDue` algorithm (Conformance.md §6.1): advances the host only at the times `nextDueTime()` names until `end`, then at the end.
+   * Returns the times advanced at. With `oracle`, a due time later than the processed time counts as one millisecond later.
+   */
+  private runDue(host: AgentHost, end: number, oracle = false): number[] {
+    const times: number[] = [];
+    const candidate = (now: number): number | null => {
+      const due = host.nextDueTime();
+      return oracle && (due === null || due > now) ? now + 1 : due;
+    };
+    let again = false;
+    for (;;) {
+      const now = this.clock.nowMs, due = candidate(now);
+      if (due !== null && due < now) throw new ConformanceError('runtime', 'NextDueTime is before the processed time.');
+      const target = Math.min(due ?? Infinity, end);
+      if (target <= now) {
+        if (due !== now) break;
+        if (again) throw new ConformanceError('runtime', 'NextDueTime names the processed time again after advancing to it.');
+        again = true;
+      } else again = false;
+      this.advanceTo(host, target);
+      times.push(target);
+      if (target >= end && candidate(target) !== target) break;
+    }
+    return times;
+  }
+
   private step(host: AgentHost, index: number, step: Obj): void {
     const op = text(step, 'op');
+    const asWritten = this.granularity === 'as-written';
     switch (op) {
-      case 'advance':
-        this.clock.advance(int(step, 'ms'));
-        this.tick(host);
+      case 'advance': {
+        const end = this.clock.nowMs + int(step, 'ms');
+        if (asWritten) this.advanceTo(host, end);
+        else this.regranulate(host, end);
         return;
+      }
       case 'run': {
         let remaining = int(step, 'ms');
         const size = int(step, 'step', 10);
         if (size < 1) throw new ConformanceError('fixture', 'A run step is at least 1 ms.');
+        if (!asWritten) {
+          if (remaining > 0) this.regranulate(host, this.clock.nowMs + remaining);
+          return;
+        }
         while (remaining > 0) {
           const d = Math.min(size, remaining);
-          this.clock.advance(d);
           remaining -= d;
-          this.tick(host);
+          this.advanceTo(host, this.clock.nowMs + d);
         }
         return;
       }
       case 'runUntilIdle': {
         const size = int(step, 'step', 10), end = this.clock.nowMs + int(step, 'maxMs', 30_000);
         this.tick(host);
-        while (this.clock.nowMs < end && this.slots.some((s) => !s.unloaded && (s.agent.activeRequest !== null || s.agent.queuedRequests.length > 0))) {
-          this.clock.advance(size);
-          this.tick(host);
+        if (!asWritten) {
+          // Ends when no agent is busy, at the as-written time: the first multiple of `size` from the start at which that holds.
+          const start = this.clock.nowMs;
+          while (this.clock.nowMs < end && this.busy) {
+            const next = Math.min(start + (Math.floor((this.clock.nowMs - start) / size) + 1) * size, end);
+            this.regranulate(host, next);
+          }
+          return;
+        }
+        while (this.clock.nowMs < end && this.busy) this.advanceTo(host, this.clock.nowMs + size);
+        return;
+      }
+      case 'nextDue': {
+        let due: number | null;
+        if ('agent' in step) {
+          const slot = this.slotOf(step);
+          due = slot.unloaded ? null : slot.agent.nextDueTime();
+        } else due = host.nextDueTime();
+        this.calls.push({ step: index, op, result: due === null ? null : milli(due) });
+        return;
+      }
+      case 'runDue': {
+        const ms = int(step, 'ms');
+        if (!Number.isInteger(ms) || ms < 0) throw new ConformanceError('fixture', 'A runDue step is at least 0 ms.');
+        const end = this.clock.nowMs + ms;
+        if (asWritten) this.calls.push({ step: index, op, result: this.runDue(host, end).map(milli) });
+        else {
+          this.regranulate(host, end);
+          this.calls.push({ step: index, op, result: null });
         }
         return;
       }
@@ -162,6 +275,7 @@ export class ScriptSession {
           slot.speech.completeDeferred();
           break;
         case 'wait': this.track(slot, agent.wait(this.requestOf(step, 'target', slot))); break;
+        case 'timedWait': this.track(slot, agent.wait(int(step, 'ms'), { interrupt: flag(step, 'interrupt') })); break;
         case 'cancel': this.calls.push({ step: index, op, result: this.requestOf(step, 'request', slot).cancel() }); break;
         case 'stopAll': this.calls.push({ step: index, op, result: agent.stopAll(kinds(step)) }); break;
         case 'reset': agent.reset(); break;
@@ -200,6 +314,16 @@ export class ScriptSession {
     const balloon = flagOrNull(step, 'balloon');
     const options = { ...(balloon !== null ? { balloon } : {}), interrupt: flag(step, 'interrupt') };
     const spec = map(step, 'speech');
+    const encoded = map(step, 'encoded');
+    if (encoded) {
+      // Encoded audio with a declared duration (Runtime.md §16.5); `sink` scripts what the platform output does with it.
+      const audio = new EncodedAudio(base64(text(encoded, 'data')), text(encoded, 'type'), int(encoded, 'durationMs'));
+      const behavior = textOrNull(encoded, 'sink') ?? 'plays';
+      if (!['plays', 'unsupported', 'decoder-error', 'playback-error'].includes(behavior)) throw new ConformanceError('fixture', 'Unknown encoded sink behavior: ' + behavior);
+      this.encodedBehavior.set(audio, { behavior, decodedMs: int(encoded, 'decodedMs', audio.durationMs) });
+      this.track(slot, slot.agent.speak(textValue, audio, options));
+      return;
+    }
     if (flag(step, 'recorded')) {
       if (!spec) throw new ConformanceError('fixture', "Recorded speech needs a 'speech' object.");
       const s = buildSpeech(spec, null);
@@ -239,6 +363,19 @@ export class ScriptSession {
       sample['t'] = milli(this.clock.nowMs);
       this.frames.push(sample);
     }
+  }
+
+  /** @internal What the scripted platform output does with an encoded audio a `speak` step sent. */
+  behaviorOf(audio: EncodedAudio): { behavior: string; decodedMs: number } {
+    return this.encodedBehavior.get(audio) ?? { behavior: 'plays', decodedMs: audio.durationMs };
+  }
+
+  /** @internal */
+  recordEncoded(agent: string, audio: EncodedAudio, offsetMs: number): void {
+    this.audio.push({
+      t: milli(this.clock.nowMs), agent, channel: 'speech', op: 'play', encoded: sha256(audio.data), type: audio.mediaType, duration: milli(audio.durationMs),
+      offset: milli(offsetMs),
+    });
   }
 
   /** @internal */
@@ -327,10 +464,24 @@ export function describeEvent(e: AgentEvent, agent: string): Value {
   return o;
 }
 
-/** An output that plays nothing and records what the runtime sends: every clip started and every stop that cuts a sounding clip. */
-class RecordingOutput implements AudioOutput {
+/**
+ * An output that plays nothing and records what the runtime sends: every clip started and every stop that cuts a sounding clip. Encoded
+ * audio is recorded as sent; the scripted behavior then sounds for its decoded length or reports a problem synchronously.
+ */
+class RecordingOutput implements EncodedAudioOutput {
   private soundingUntil = -1;
   constructor(private readonly session: ScriptSession, private readonly agent: string, private readonly channel: string) {}
+  playEncoded(audio: EncodedAudio, offsetMs: number, problem: (message: string) => void): void {
+    this.session.recordEncoded(this.agent, audio, offsetMs);
+    const { behavior, decodedMs } = this.session.behaviorOf(audio);
+    this.soundingUntil = -1;
+    switch (behavior) {
+      case 'plays': this.soundingUntil = this.session.nowMs + decodedMs - offsetMs; break;
+      case 'unsupported': problem('the output cannot play ' + audio.mediaType); break;
+      case 'decoder-error': problem('the decoder rejected the audio'); break;
+      default: problem('the output failed'); break;
+    }
+  }
   play(clip: WaveAudio, offsetMs: number): void {
     this.session.recordAudio(this.agent, this.channel, 'play', clip, offsetMs);
     this.soundingUntil = this.session.nowMs + clip.durationMs - offsetMs;

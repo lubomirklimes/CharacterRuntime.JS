@@ -77,6 +77,10 @@ export class BalloonController {
   get state(): BalloonState {
     return this.current;
   }
+  /** When an auto-hiding balloon hides (null: no hide is pending). */
+  get hideTime(): number | null {
+    return this.hideAt;
+  }
   show(time: number, request: number, kind: BalloonKind, text: string, style: BalloonStyle, anchor: Point, revealAll: boolean): void {
     this.layout = wrapText(text, style.charsPerLine);
     this.hideAt = null;

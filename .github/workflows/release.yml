@@ -61,6 +61,14 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      # The fixtures come from the conformance revision committed with the tag: no local copies, no uncommitted pointer.
+      - name: Conformance submodule revision
+        shell: bash
+        run: |
+          status="$(git submodule status conformance)"
+          echo "$status"
+          case "$status" in [+-U]*) echo "conformance is not checked out at the committed revision"; exit 1;; esac
+          test -z "$(git -C conformance status --porcelain)"
       # package.json and package-lock.json take the tag's version in this workspace only: no commit, no tag, no lifecycle scripts.
       - name: Apply the release version
         run: |
@@ -75,7 +83,7 @@ jobs:
         run: npm run typecheck
       - name: Tests
         run: npm test
-      - name: Conformance (all scenarios and the published digest)
+      - name: Conformance (all suites and the published digests)
         run: npm run conformance
       - name: Build
         run: npm run build
@@ -96,23 +104,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Browser tests failed.' }
         env:
           PLAYWRIGHT_CHANNEL: chrome
-      - name: Pack the npm package
+      - name: Package consumers
+        run: npm run consumers:check
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
+      # The npm package (npm pack of the build above), the CharacterPlayer.Web static site (with LICENSE and THIRD-PARTY-NOTICES.md) and
+      # SHA256SUMS.txt, then the exact inventory, checksums, package identity, manifest, exports and archive contents are verified.
+      - name: Release assets
         run: |
-          New-Item -ItemType Directory artifacts/release | Out-Null
-          $packed = npm pack --ignore-scripts --json --pack-destination artifacts/release | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'npm pack failed.' }
-          $expected = "lubomirklimes-character-runtime-$env:RELEASE_VERSION.tgz"
-          if ($packed.Count -ne 1 -or $packed[0].name -ne '@lubomirklimes/character-runtime' -or $packed[0].version -ne $env:RELEASE_VERSION -or $packed[0].filename -ne $expected) {
-            throw "Unexpected package: $($packed.filename -join ', ')"
-          }
-      - name: Package CharacterPlayer.Web (static web site)
-        run: |
-          $out = 'samples/CharacterPlayer.Web/dist'
-          Copy-Item LICENSE $out
-          $files = Get-ChildItem $out -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') }
-          $unexpected = $files | Where-Object { $_ -cnotmatch '^(index\.html|LICENSE|assets/[A-Za-z0-9_.-]+\.(js|css))$' }
-          if ($unexpected -or 'index.html' -cnotin $files) { throw "Unexpected player files: $($files -join ', ')" }
-          Compress-Archive -Path "$out/*" -DestinationPath "artifacts/release/CharacterPlayer.Web-$env:RELEASE_VERSION-web.zip"
+          node tools/release/release-assets.mjs build $env:RELEASE_VERSION artifacts/release
+          if ($LASTEXITCODE -ne 0) { throw 'Building or verifying the release assets failed.' }
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets
@@ -130,16 +131,17 @@ jobs:
         with:
           name: release-assets
           path: artifacts/release
-      - name: Check the release assets and generate SHA-256 checksums
+      # The build job generated and verified SHA256SUMS.txt: check the transferred files against it (every file listed, nothing else).
+      - name: Verify the downloaded assets
         working-directory: artifacts/release
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          $expected = "lubomirklimes-character-runtime-$env:RELEASE_VERSION.tgz", "CharacterPlayer.Web-$env:RELEASE_VERSION-web.zip"
-          $actual = Get-ChildItem -File | ForEach-Object Name
-          if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw "Unexpected release assets: $($actual -join ', ')" }
-          $sums = Get-ChildItem -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
-          Set-Content SHA256SUMS.txt $sums
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS.txt
+          diff <(ls -1 | LC_ALL=C sort) <(printf '%s\n' "CharacterPlayer.Web-$RELEASE_VERSION-web.zip" SHA256SUMS.txt "lubomirklimes-character-runtime-$RELEASE_VERSION.tgz" | LC_ALL=C sort)
+          diff <(ls -1 | grep -vx SHA256SUMS.txt | LC_ALL=C sort) <(cut -c67- SHA256SUMS.txt | LC_ALL=C sort)
       # Only this step accesses GitHub release APIs. A new release stays a draft until every asset is uploaded and verified. A draft left
       # by a failed run is completed; a release that is already published is never changed.
       - name: Create draft, upload and verify all assets, then publish
@@ -152,19 +154,27 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = "v$env:RELEASE_VERSION"
           $assets = Get-ChildItem artifacts/release -File
-          $existing = gh release view $tag --json isDraft 2> $null | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or -not $existing) {
+          $existing = gh release view $tag --json isDraft 2> $null
+          if ($LASTEXITCODE -eq 0) {
+            # A rerun may complete its own draft; a published release is never modified.
+            if (-not ($existing | ConvertFrom-Json).isDraft) { throw "The GitHub Release $tag is already published; its assets are not replaced." }
+          } else {
             $flags = @('--draft', '--verify-tag', '--generate-notes', '--title', "CharacterRuntime.JS $env:RELEASE_VERSION")
             if ($env:RELEASE_PRERELEASE -eq 'true') { $flags += '--prerelease' }
             gh release create $tag @flags
             if ($LASTEXITCODE -ne 0) { throw 'Creating the draft release failed.' }
-          } elseif (-not $existing.isDraft) {
-            throw "The GitHub Release $tag is already published; its assets are not replaced."
           }
           gh release upload $tag @($assets.FullName) --clobber
           if ($LASTEXITCODE -ne 0) { throw 'Uploading the release assets failed.' }
-          $uploaded = gh release view $tag --json assets --jq '.assets[].name'
+          $uploaded = @(gh release view $tag --json assets --jq '.assets[].name')
           if ($LASTEXITCODE -ne 0) { throw 'Reading the release assets failed.' }
-          if (Compare-Object ($assets.Name | Sort-Object) ($uploaded | Sort-Object)) { throw "Release assets differ: $($uploaded -join ', ')" }
+          if (Compare-Object ($assets.Name | Sort-Object) ($uploaded | Sort-Object)) { throw "The draft's assets differ from the verified set: $($uploaded -join ', ')" }
+          # The uploaded assets, downloaded again, must match the verified checksums before the release is published.
+          gh release download $tag --dir artifacts/uploaded
+          if ($LASTEXITCODE -ne 0) { throw 'Downloading the uploaded release assets failed.' }
+          Push-Location artifacts/uploaded
+          sha256sum --check --strict SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw 'The uploaded release assets do not match SHA256SUMS.txt.' }
+          Pop-Location
           gh release edit $tag --draft=false --prerelease=$env:RELEASE_PRERELEASE
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }

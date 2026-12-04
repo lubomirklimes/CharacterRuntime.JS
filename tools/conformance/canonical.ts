@@ -110,8 +110,8 @@ export function firstDifference(expected: Value, actual: Value, path = '$'): str
   const isObject = (v: Value): v is { [key: string]: Value } => v !== null && typeof v === 'object' && !Array.isArray(v);
   if (isObject(expected) && isObject(actual)) {
     for (const key of [...new Set([...Object.keys(expected), ...Object.keys(actual)])].sort()) {
-      if (!(key in expected)) return `${path}.${key}: unexpected member ${short(actual[key]!)}`;
-      if (!(key in actual)) return `${path}.${key}: missing member (expected ${short(expected[key]!)})`;
+      if (!Object.hasOwn(expected, key)) return `${path}.${key}: unexpected member ${short(actual[key]!)}`;
+      if (!Object.hasOwn(actual, key)) return `${path}.${key}: missing member (expected ${short(expected[key]!)})`;
       const d = firstDifference(expected[key]!, actual[key]!, `${path}.${key}`);
       if (d) return d;
     }

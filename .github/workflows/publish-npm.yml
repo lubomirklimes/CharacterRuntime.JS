@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published GitHub Release tag to publish to npm (for example v0.1.0-preview.1)'
+        description: 'Published GitHub Release tag to publish to npm (for example v1.0.0)'
         required: true
         type: string
 
@@ -34,12 +34,22 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Check the publishing environment
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $npm = npm --version
           if ($LASTEXITCODE -ne 0 -or [version]($npm -replace '-.*$', '') -lt [version]'11.5.1') { throw "npm $npm does not support Trusted Publishing." }
+          $pattern = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ($env:RELEASE_TAG -cnotmatch $pattern) { throw "'$env:RELEASE_TAG' is not a release tag (expected v<major>.<minor>.<patch>[-<prerelease>])." }
           if (Test-Path artifacts/npm-publish) { throw 'The publish directory must be fresh.' }
+      # The release asset checks of the tagged revision (no submodules, no dependencies, no build).
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: tools/release
       # The package published is exactly the asset of the GitHub Release built and tested by the release workflow.
-      - name: Download and validate the release package
+      - name: Download and validate the release assets
         id: package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,11 +57,12 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $pattern = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          if ($env:RELEASE_TAG -cnotmatch $pattern) { throw "'$env:RELEASE_TAG' is not a release tag (expected v<major>.<minor>.<patch>[-<prerelease>])." }
           $tag = $env:RELEASE_TAG
-          $version = $tag.Substring(1)
-          $prerelease = $version.Contains('-')
+          $metadata = @{}
+          foreach ($line in node tools/release/release-assets.mjs tag $tag) { $key, $value = $line -split '=', 2; $metadata[$key] = $value }
+          if ($LASTEXITCODE -ne 0) { throw "'$tag' is not a release tag." }
+          $version = $metadata['version']
+          $prerelease = $metadata['prerelease'] -eq 'true'
 
           $release = gh release view $tag --json isDraft,isPrerelease,tagName
           if ($LASTEXITCODE -ne 0 -or -not $release) { throw "No GitHub Release exists for $tag." }
@@ -70,41 +81,35 @@ jobs:
           }
           if ($object.type -ne 'commit' -or $object.sha -notmatch '^[0-9a-f]{40}$') { throw "The tag $tag does not point to a commit." }
           $commit = $object.sha
+          if ((git rev-parse HEAD) -ne $commit) { throw "The checked-out tag is not $commit." }
           $runs = gh run list --workflow release.yml --commit $commit --event push --status success --json headBranch,headSha
           if ($LASTEXITCODE -ne 0) { throw 'Reading the release workflow runs failed.' }
           if (-not ($runs | ConvertFrom-Json | Where-Object { $_.headBranch -ceq $tag -and $_.headSha -eq $commit })) {
             throw "No successful release workflow run built $tag from $commit."
           }
 
+          # Every asset of the release: the exact inventory, SHA256SUMS.txt, the package identity, manifest and contents, the player.
           $dir = 'artifacts/npm-publish'
-          gh release download $tag --dir $dir --pattern '*.tgz' --pattern 'SHA256SUMS.txt'
+          gh release download $tag --dir $dir
           if ($LASTEXITCODE -ne 0) { throw 'Downloading the release assets failed.' }
+          node tools/release/release-assets.mjs verify $version $dir
+          if ($LASTEXITCODE -ne 0) { throw "The assets of $tag failed verification." }
           $file = "lubomirklimes-character-runtime-$version.tgz"
-          $actual = Get-ChildItem $dir -File -Filter *.tgz | ForEach-Object Name
-          if (@($actual).Count -ne 1 -or $actual -cne $file) { throw "Release packages do not match $version`: $($actual -join ', ')" }
-          $path = "./$dir/$file"
-
-          $sums = @{}
-          foreach ($line in Get-Content (Join-Path $dir SHA256SUMS.txt)) { $hash, $name = $line -split '\s+', 2; $sums[$name] = $hash }
-          if (-not $sums[$file] -or (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sums[$file]) { throw "Checksum mismatch: $file" }
 
           # A version that is already on the registry fails here (a new package is E404), and npm publish would also refuse it.
           $published = npm view "@lubomirklimes/character-runtime@$version" version --registry https://registry.npmjs.org/ 2>&1
           if ($LASTEXITCODE -eq 0 -and "$published".Trim()) { throw "@lubomirklimes/character-runtime@$version is already published." }
           if ($LASTEXITCODE -ne 0 -and "$published" -notmatch 'E404') { throw "Checking the registry failed: $published" }
 
-          $entries = tar -tzf $path
-          if ($LASTEXITCODE -ne 0 -or ($entries | Where-Object { -not $_.StartsWith('package/') })) { throw "$file is not an npm package archive." }
-          $manifest = (tar -xzOf $path package/package.json) -join "`n" | ConvertFrom-Json
-          if ($manifest.name -cne '@lubomirklimes/character-runtime' -or $manifest.version -cne $version) {
-            throw "$file contains $($manifest.name)@$($manifest.version), expected @lubomirklimes/character-runtime@$version."
-          }
-
-          "path=$path" >> $env:GITHUB_OUTPUT
-          "dist-tag=$(if ($prerelease) { 'preview' } else { 'latest' })" >> $env:GITHUB_OUTPUT
-          "Publishing $file ($($sums[$file])) from $tag at $commit" >> $env:GITHUB_STEP_SUMMARY
+          $sha512 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes("$dir/$file")))
+          "path=./$dir/$file" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "integrity=sha512-$sha512" >> $env:GITHUB_OUTPUT
+          "dist-tag=$($metadata['dist-tag'])" >> $env:GITHUB_OUTPUT
+          "Publishing $file from $tag at $commit with the dist-tag $($metadata['dist-tag'])" >> $env:GITHUB_STEP_SUMMARY
       # All checks precede publication. Authentication is Trusted Publishing: npm exchanges this job's OIDC token for a short-lived
-      # publish credential and attaches a provenance attestation of this workflow run. Prereleases go to `preview`, never to `latest`.
+      # publish credential; from a public repository it also attaches a provenance attestation of this workflow run. Stable versions go
+      # to `latest`, prereleases to `preview`, never to `latest`.
       - name: Publish the validated package
         env:
           PACKAGE_PATH: ${{ steps.package.outputs.path }}
@@ -112,3 +117,19 @@ jobs:
         run: |
           npm publish $env:PACKAGE_PATH --access public --tag $env:DIST_TAG --ignore-scripts --registry https://registry.npmjs.org/
           if ($LASTEXITCODE -ne 0) { throw 'npm publish failed.' }
+      # The registry serves exactly the published archive under the selected dist-tag (the registry may take a moment to update).
+      - name: Verify the published package
+        env:
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+          INTEGRITY: ${{ steps.package.outputs.integrity }}
+          DIST_TAG: ${{ steps.package.outputs.dist-tag }}
+        run: |
+          $spec = "@lubomirklimes/character-runtime@$env:RELEASE_VERSION"
+          for ($attempt = 1; ; $attempt++) {
+            $integrity = npm view $spec dist.integrity --registry https://registry.npmjs.org/ 2> $null
+            $tagged = npm view @lubomirklimes/character-runtime "dist-tags.$env:DIST_TAG" --registry https://registry.npmjs.org/ 2> $null
+            if ("$integrity".Trim() -eq $env:INTEGRITY -and "$tagged".Trim() -eq $env:RELEASE_VERSION) { break }
+            if ($attempt -ge 10) { throw "The registry serves $spec as '$integrity' with $env:DIST_TAG = '$tagged'; expected $env:INTEGRITY." }
+            Start-Sleep -Seconds 15
+          }
+          "Published $spec ($env:INTEGRITY) as $env:DIST_TAG" >> $env:GITHUB_STEP_SUMMARY

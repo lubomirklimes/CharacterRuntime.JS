@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('../../conformance/', import.meta.url));
+/**
+ * The shared conformance suite: the `conformance` submodule, or the directory named by the environment variable
+ * `CHARACTER_CONFORMANCE_ROOT` (for example an uncommitted checkout of the specification repository).
+ */
+const override = process.env['CHARACTER_CONFORMANCE_ROOT'];
+const root = override ? override.replace(/[\\/]*$/, '/') : fileURLToPath(new URL('../../conformance/', import.meta.url));
 
 /** The bytes of a synthetic character input of the shared conformance suite. */
 export function conformanceInput(name: string): Uint8Array {

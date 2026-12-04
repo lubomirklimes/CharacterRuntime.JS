@@ -30,8 +30,36 @@ describe('dependency boundaries', () => {
     expect(imports('index.ts').some((i) => i.includes('browser'))).toBe(false);
   });
 
+  it('keeps the CharacterScript language core independent of the runtime, ACS, packages and the browser', () => {
+    for (const file of files('basic')) {
+      expect(imports(file).filter((i) => /\/(core|acs|browser|script|pack|scriptpack)\//.test(i) || /^\.\.\/\.\.\/(index|core|acs)/.test(i) || i.startsWith('node:')), file).toEqual([]);
+      expect(BROWSER_GLOBALS.test(code(file)), file).toBe(false);
+    }
+  });
+
+  it('keeps CharacterPack free of the script layers and the browser', () => {
+    for (const file of files('pack')) {
+      expect(imports(file).filter((i) => /\/(basic|script|scriptpack|browser)\//.test(i) || i.startsWith('node:')), file).toEqual([]);
+      expect(BROWSER_GLOBALS.test(code(file)), file).toBe(false);
+    }
+  });
+
+  it('keeps script hosting and the pack bridge free of browser code, without cycles back from lower layers', () => {
+    for (const file of files('script')) {
+      expect(imports(file).filter((i) => /\/(pack|scriptpack|browser)\//.test(i) || i.startsWith('node:')), file).toEqual([]);
+      expect(BROWSER_GLOBALS.test(code(file)), file).toBe(false);
+    }
+    for (const file of files('scriptpack')) {
+      expect(imports(file).filter((i) => i.includes('/browser/') || i.startsWith('node:')), file).toEqual([]);
+      expect(BROWSER_GLOBALS.test(code(file)), file).toBe(false);
+    }
+    for (const file of [...files('core'), ...files('acs')])
+      expect(imports(file).filter((i) => /\/(basic|script|pack|scriptpack)\//.test(i)), file).toEqual([]);
+    expect(imports('index.ts').filter((i) => /\/(basic|script|pack|scriptpack)\//.test(i))).toEqual([]);
+  });
+
   it('keeps tests and tools out of the production sources', () => {
-    for (const file of [...files('acs'), ...files('core'), ...files('browser')])
+    for (const file of [...files('acs'), ...files('core'), ...files('browser'), ...files('basic'), ...files('script'), ...files('pack'), ...files('scriptpack')])
       expect(imports(file).filter((i) => i.includes('tests/') || i.includes('tools/') || i.includes('vitest')), file).toEqual([]);
   });
 });

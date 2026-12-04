@@ -165,10 +165,12 @@ describe('player architecture', () => {
   const src = fileURLToPath(new URL('../src/', import.meta.url));
   const files = readdirSync(src).filter((f) => f.endsWith('.ts'));
 
-  it('uses only the public browser entry point of the SDK', () => {
+  it('uses only the public entry points of the SDK (and the conformance script examples as text)', () => {
+    const entryPoints = ['browser', 'script', 'pack', 'scriptpack'].map((e) => `@lubomirklimes/character-runtime/${e}`);
     for (const file of files) {
       const imports = [...readFileSync(join(src, file), 'utf8').matchAll(/^(?:import|export)[^;]*? from '([^']+)'/gm)].map((m) => m[1]!);
-      expect(imports.filter((i) => !i.startsWith('./') && i !== '@lubomirklimes/character-runtime/browser'), file).toEqual([]);
+      const example = (i: string) => /^\.\.\/\.\.\/\.\.\/conformance\/examples\/script\/[\w-]+\.charscript\?raw$/.test(i);
+      expect(imports.filter((i) => !i.startsWith('./') && !entryPoints.includes(i) && !example(i)), file).toEqual([]);
     }
   });
 

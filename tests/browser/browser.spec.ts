@@ -1,33 +1,109 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { open } from './helpers.js';
 
 // Real-browser verification of the SDK: the same portable runtime in the browser's JavaScript engine (conformance), Canvas 2D rendering,
 // Web Audio output, pointer events, Web Speech and disposal. The page loads the built package from /dist.
 
-const PUBLISHED_DIGEST = 'a4a3d5af393b5b75080afd2358dee28be5d812adb16122c7ada3376acd0e7510';
+// The conformance runner of tools/conformance (built by tsconfig.tools.json into /build) runs against the BUILT PACKAGE: an import map
+// redirects its imports of /build/src/ to /dist/, and the test checks that no module was loaded from /build/src/.
+const CONFORMANCE_PAGE = '/tests/browser/conformance-dist.html';
+const CONFORMANCE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>conformance</title>
+<script type="importmap">{"imports": {"/build/src/": "/dist/"}}</script></head><body>
+<script type="module">window.ready = true;</script></body></html>`;
 
-test('runs the shared conformance suite in the browser with the same digest as Node.js', async ({ page }) => {
-  await open(page);
-  const result = await page.evaluate(async () => {
-    const { runSuite } = await import('/build/tools/conformance/runner.js' as string);
-    const base = '/conformance/';
+interface BrowserOutcome {
+  label: string; ran: boolean; total: number; passed: number; suiteSha256: string | null; problems: string[]; failures: string[];
+  checkerFailures: string[];
+}
+
+async function runConformanceInBrowser(page: Page, suites: string[]): Promise<{ outcomes: BrowserOutcome[]; fromBuildSrc: string[]; fromDist: number }> {
+  await page.route('**' + CONFORMANCE_PAGE, (route) => route.fulfill({ contentType: 'text/html', body: CONFORMANCE_HTML }));
+  await page.goto(CONFORMANCE_PAGE);
+  await page.waitForFunction(() => (window as unknown as { ready?: boolean }).ready === true);
+  return page.evaluate(async (names: string[]) => {
+    const { runSuites } = await import('/build/tools/conformance/suites.js' as string);
     const files = new Map<string, Uint8Array>();
-    const fetchBytes = async (path: string) => new Uint8Array(await (await fetch(base + path)).arrayBuffer());
+    const fetchBytes = async (path: string) => {
+      const response = await fetch('/conformance/' + path);
+      if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    };
+    for (const manifestPath of ['manifest.json', 'pack/manifest.json', 'script/manifest.json']) {
+      const bytes = await fetchBytes(manifestPath);
+      files.set(manifestPath, bytes);
+      const manifest = JSON.parse(new TextDecoder().decode(bytes)) as { fixtures: { file: string }[]; inputs: { file: string }[] };
+      await Promise.all([...manifest.fixtures, ...manifest.inputs].map(async (f) => files.set(f.file, await fetchBytes(f.file))));
+    }
+    const outcomes = await runSuites((path: string) => {
+      const bytes = files.get(path);
+      if (!bytes) throw new Error('Missing file ' + path);
+      return bytes;
+    }, names);
+    const loaded = performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname);
+    return {
+      outcomes: outcomes.map((o: any) => ({
+        label: o.label, ran: o.ran, total: o.total, passed: o.passed, suiteSha256: o.suiteSha256, problems: o.problems,
+        failures: o.failures.map((f: { id: string }) => f.id),
+        checkerFailures: o.fixtures.filter((f: any) => !f.pass && JSON.stringify(f.actual) === '{"runnerError":"script-checker"}').map((f: any) => f.id),
+      })),
+      fromBuildSrc: loaded.filter((p) => p.startsWith('/build/src/')),
+      fromDist: loaded.filter((p) => p.startsWith('/dist/')).length,
+    };
+  }, suites);
+}
+
+test('runs the shared runtime conformance suite in the browser through the built package with the published digests', async ({ page }) => {
+  const { outcomes, fromBuildSrc, fromDist } = await runConformanceInBrowser(page, ['runtime', 'runtime-1.0']);
+  expect(fromBuildSrc).toEqual([]);
+  expect(fromDist).toBeGreaterThan(20);
+  const runtime = outcomes.find((o) => o.label === 'runtime')!;
+  expect(runtime.failures).toEqual([]);
+  expect(runtime.problems).toEqual([]);
+  expect([runtime.total, runtime.passed, runtime.suiteSha256]).toEqual([430, 430, '1ad305cb5a4676cfa3b58072afb8309862804fb7e0681cfb0e23b1b3816e8680']);
+  const baseline = outcomes.find((o) => o.label === 'runtime-1.0')!;
+  expect(baseline.problems).toEqual([]);
+  expect([baseline.total, baseline.passed, baseline.suiteSha256]).toEqual([371, 371, '9c0f5d4dda9b8fb821fe5c079517816471fc1d15201810abf4230e733b6cb320']);
+});
+
+test('steps the runtime suite to the reported due times in the browser exactly as in 1 ms steps (Runtime.md §4.7)', async ({ page }) => {
+  await runConformanceInBrowser(page, []);
+  const result = await page.evaluate(async () => {
+    const { checkSuiteGranularity } = await import('/build/tools/conformance/runner.js' as string);
+    const files = new Map<string, Uint8Array>();
+    const fetchBytes = async (path: string) => new Uint8Array(await (await fetch('/conformance/' + path)).arrayBuffer());
     const manifestBytes = await fetchBytes('manifest.json');
     files.set('manifest.json', manifestBytes);
     const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as { fixtures: { file: string }[]; inputs: { file: string }[] };
     await Promise.all([...manifest.fixtures, ...manifest.inputs].map(async (f) => files.set(f.file, await fetchBytes(f.file))));
-    const suite = await runSuite((path: string) => {
-      const bytes = files.get(path);
-      if (!bytes) throw new Error('Missing file ' + path);
-      return bytes;
-    });
-    return { total: suite.fixtures.length, passed: suite.passed, digest: suite.suiteSha256, failed: suite.fixtures.filter((f: { pass: boolean }) => !f.pass).map((f: { id: string }) => f.id) };
+    const checks = await checkSuiteGranularity((path: string) => files.get(path)!, undefined, ['due']);
+    return { total: checks.length, different: checks.filter((c: { differences: Record<string, string | null> }) => c.differences['due'] !== null).map((c: { id: string }) => c.id) };
   });
-  expect(result.failed).toEqual([]);
-  expect(result.total).toBe(371);
-  expect(result.passed).toBe(371);
-  expect(result.digest).toBe(PUBLISHED_DIGEST);
+  expect(result.total).toBe(235);
+  expect(result.different).toEqual([]);
+});
+
+test('runs the CharacterPack conformance suite in the browser through the built package (synchronous and asynchronous API)', async ({ page }) => {
+  const { outcomes, fromBuildSrc } = await runConformanceInBrowser(page, ['pack']);
+  expect(fromBuildSrc).toEqual([]);
+  expect(outcomes.map((o) => o.label)).toEqual(['pack (sync)', 'pack (async)']);
+  for (const o of outcomes) {
+    // The CharacterScript checker hook (tools/conformance/suites.ts) is set: the run is complete.
+    expect(o.total).toBe(259);
+    expect(o.checkerFailures).toEqual([]);
+    expect(o.failures).toEqual([]);
+    expect(o.problems).toEqual([]);
+    expect(o.suiteSha256).toBe('dd720b4b6e38f531e5e5e5098d75d337c0d7c3d2d91fe4c00488d70c8f30cfd9');
+  }
+});
+
+test('runs the CharacterScript conformance suite in the browser, including the four-granularity rule', async ({ page }) => {
+  const { outcomes, fromBuildSrc } = await runConformanceInBrowser(page, ['script']);
+  expect(fromBuildSrc).toEqual([]);
+  const script = outcomes[0]!;
+  expect(script.ran).toBe(true);
+  expect(script.failures).toEqual([]);
+  expect(script.problems).toEqual([]);
+  expect([script.total, script.suiteSha256]).toEqual([354, 'a19f5c23ab5c0b37e5a44a42d84011953084d51ef01ea2a76202eab50c9b32c8']);
 });
 
 test('renders composed frames into a canvas with transparency, scale and high-DPI backing', async ({ page }) => {
@@ -123,6 +199,48 @@ test('delivers pointer events with character coordinates and an opacity hit test
     return { children: document.getElementById('stage')!.children.length, delivered: (window as any).pointerEvents.length - before, agents: host.agents.length };
   });
   expect(after).toEqual({ children: 0, delivered: 0, agents: 0 });
+});
+
+test('presents the characters a script loads and removes them when the script unloads them', async ({ page }) => {
+  await open(page);
+  const result = await page.evaluate(async () => {
+    const { BrowserCharacterHost, CharacterSource, ManualClock, AgentHost } = (window as any).runtime;
+    const { CharacterScript, ScriptBindings, ScriptHost } = await import('/dist/script/index.js' as string);
+    const text = await (await fetch('/conformance/inputs/baseline.b64')).text();
+    const source = CharacterSource.fromBytes(Uint8Array.from(atob(text.replace(/\s+/g, '')), (c) => c.charCodeAt(0)));
+    const stage = document.getElementById('stage')!;
+    const clock = new ManualClock();
+    const host = new BrowserCharacterHost(stage, { clock, audio: false, speech: false, autoStart: false, pixelRatio: 1 });
+    const scripts = new ScriptHost(host.host, clock);
+    scripts.onCharacterLoaded = (e: any) => host.attach(e.agent);
+    scripts.onCharacterUnloaded = (e: any) => host.remove(e.agent);
+    const tree = CharacterScript.parse('Version 1.0\nDim C As Character\nPublic Sub Main()\n    Set C = LoadCharacter("c")\n    C.Left = 40\n    C.Show\nEnd Sub\n').tree;
+    const instance = scripts.createInstance(tree, new ScriptBindings({ resolver: { characters: (id: string) => (id === 'c' ? source : null) } })).get();
+    instance.run('Main').get();
+    scripts.advance(2000);
+    host.tick();
+    const agent = host.agents[0];
+    const canvas = host.canvasOf(agent);
+    const shown = { agents: host.agents.length, canvas: canvas !== null, display: (canvas?.parentElement as HTMLElement | null)?.style.display, children: stage.children.length };
+    host.attach(agent); // twice: harmless
+    const twice = stage.children.length;
+    const foreign = new AgentHost(clock).create(source);
+    let refused = '';
+    try {
+      host.attach(foreign);
+    } catch (e) {
+      refused = (e as Error).message;
+    }
+    instance.dispose();
+    const after = { agents: host.agents.length, children: stage.children.length, canvas: host.canvasOf(agent) };
+    scripts.dispose();
+    host.dispose();
+    return { shown, twice, refused, after };
+  });
+  expect(result.shown).toEqual({ agents: 1, canvas: true, display: 'block', children: 2 });
+  expect(result.twice).toBe(2);
+  expect(result.refused).toMatch(/not on this host/);
+  expect(result.after).toEqual({ agents: 0, children: 0, canvas: null });
 });
 
 test('plays sound effects through Web Audio voices, concurrently, and closes the context on disposal', async ({ page }) => {
