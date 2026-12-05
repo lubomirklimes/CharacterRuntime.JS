@@ -96,10 +96,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "The assets of $tag failed verification." }
           $file = "lubomirklimes-character-runtime-$version.tgz"
 
-          # A version that is already on the registry fails here (a new package is E404), and npm publish would also refuse it.
-          $published = npm view "@lubomirklimes/character-runtime@$version" version --registry https://registry.npmjs.org/ 2>&1
-          if ($LASTEXITCODE -eq 0 -and "$published".Trim()) { throw "@lubomirklimes/character-runtime@$version is already published." }
-          if ($LASTEXITCODE -ne 0 -and "$published" -notmatch 'E404') { throw "Checking the registry failed: $published" }
+          # A version that is already on the registry fails here, and npm publish would also refuse it. The package exists (Trusted
+          # Publishing is configured on it), so any registry failure stops the publication. npm view prints a lone version as a string.
+          $errors = Join-Path $env:RUNNER_TEMP npm-view-versions.err
+          $listed = npm view @lubomirklimes/character-runtime versions --json --registry https://registry.npmjs.org/ 2> $errors
+          if ($LASTEXITCODE -ne 0) { throw "Reading the published versions failed: $((Get-Content $errors -Raw) + ($listed -join "`n"))" }
+          $versions = @(($listed -join "`n") | ConvertFrom-Json)
+          if ($versions.Count -eq 0 -or ($versions | Where-Object { $_ -isnot [string] })) { throw "Unexpected registry response: $listed" }
+          if ($versions -ccontains $version) { throw "@lubomirklimes/character-runtime@$version is already published." }
 
           $sha512 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes("$dir/$file")))
           "path=./$dir/$file" >> $env:GITHUB_OUTPUT
@@ -107,6 +111,8 @@ jobs:
           "integrity=sha512-$sha512" >> $env:GITHUB_OUTPUT
           "dist-tag=$($metadata['dist-tag'])" >> $env:GITHUB_OUTPUT
           "Publishing $file from $tag at $commit with the dist-tag $($metadata['dist-tag'])" >> $env:GITHUB_STEP_SUMMARY
+          # Every failure above threw; the runner would otherwise turn the exit code of the last native command into the step's result.
+          exit 0
       # All checks precede publication. Authentication is Trusted Publishing: npm exchanges this job's OIDC token for a short-lived
       # publish credential; from a public repository it also attaches a provenance attestation of this workflow run. Stable versions go
       # to `latest`, prereleases to `preview`, never to `latest`.
@@ -124,12 +130,22 @@ jobs:
           INTEGRITY: ${{ steps.package.outputs.integrity }}
           DIST_TAG: ${{ steps.package.outputs.dist-tag }}
         run: |
+          # One query for the version's integrity and the dist-tags. Until the registry has caught up it may answer E404 or the old
+          # dist-tag; those attempts are retried, and only a matching answer ends the step successfully.
           $spec = "@lubomirklimes/character-runtime@$env:RELEASE_VERSION"
           for ($attempt = 1; ; $attempt++) {
-            $integrity = npm view $spec dist.integrity --registry https://registry.npmjs.org/ 2> $null
-            $tagged = npm view @lubomirklimes/character-runtime "dist-tags.$env:DIST_TAG" --registry https://registry.npmjs.org/ 2> $null
-            if ("$integrity".Trim() -eq $env:INTEGRITY -and "$tagged".Trim() -eq $env:RELEASE_VERSION) { break }
-            if ($attempt -ge 10) { throw "The registry serves $spec as '$integrity' with $env:DIST_TAG = '$tagged'; expected $env:INTEGRITY." }
+            $listed = npm view $spec dist.integrity dist-tags --json --registry https://registry.npmjs.org/ 2> $null
+            $code = $LASTEXITCODE
+            $integrity = $null; $tagged = $null
+            if ($code -eq 0) {
+              try {
+                $view = ($listed -join "`n") | ConvertFrom-Json -AsHashtable
+                $integrity = $view['dist.integrity']; $tagged = $view['dist-tags'][$env:DIST_TAG]
+              } catch { }
+            }
+            if ($integrity -ceq $env:INTEGRITY -and $tagged -ceq $env:RELEASE_VERSION) { break }
+            if ($attempt -ge 10) { throw "The registry serves $spec as '$integrity' with $env:DIST_TAG = '$tagged' (npm exit $code); expected $env:INTEGRITY." }
             Start-Sleep -Seconds 15
           }
           "Published $spec ($env:INTEGRITY) as $env:DIST_TAG" >> $env:GITHUB_STEP_SUMMARY
+          exit 0
