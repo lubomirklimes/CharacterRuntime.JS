@@ -28,7 +28,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # npm Trusted Publishing (OIDC) needs npm 11.5.1 or later and Node.js 22.14.0 or later. No token is configured.
+      # npm Trusted Publishing (OIDC) needs Node.js 22.14.0 or later; the npm version is checked below. No token is configured.
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -37,17 +37,36 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          $npm = npm --version
-          if ($LASTEXITCODE -ne 0 -or [version]($npm -replace '-.*$', '') -lt [version]'11.5.1') { throw "npm $npm does not support Trusted Publishing." }
           $pattern = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
           if ($env:RELEASE_TAG -cnotmatch $pattern) { throw "'$env:RELEASE_TAG' is not a release tag (expected v<major>.<minor>.<patch>[-<prerelease>])." }
           if (Test-Path artifacts/npm-publish) { throw 'The publish directory must be fresh.' }
-      # The release asset checks of the tagged revision (no submodules, no dependencies, no build).
-      - uses: actions/checkout@v7
+      # Two read-only checkouts of tools/release (no submodules, no dependencies, no build): `release` is the requested tag, whose asset
+      # validator checks the assets it built; `workflow` is the exact commit this workflow run executes (github.workflow_sha, an
+      # immutable SHA), which provides the publishing helper, so a release tagged before the helper existed can still be published.
+      - name: Check out the release asset validator of the tag
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag }}
+          path: release
           persist-credentials: false
           sparse-checkout: tools/release
+      - name: Check out the publishing helper of this workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow
+          persist-credentials: false
+          sparse-checkout: tools/release
+      - name: Check the checked-out revisions
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $helper = git -C workflow rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $helper -ne $env:WORKFLOW_SHA) { throw "The publishing helper is not at the workflow revision $env:WORKFLOW_SHA." }
+          if (-not (Test-Path release/tools/release/release-assets.mjs) -or -not (Test-Path workflow/tools/release/npm-publish.mjs)) { throw 'A release tool is missing.' }
+          "Asset validator: $(git -C release rev-parse HEAD) ($env:RELEASE_TAG); publishing helper: $helper" >> $env:GITHUB_STEP_SUMMARY
+          exit 0
       # The package published is exactly the asset of the GitHub Release built and tested by the release workflow.
       - name: Download and validate the release assets
         id: package
@@ -59,7 +78,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           $metadata = @{}
-          foreach ($line in node tools/release/release-assets.mjs tag $tag) { $key, $value = $line -split '=', 2; $metadata[$key] = $value }
+          foreach ($line in node release/tools/release/release-assets.mjs tag $tag) { $key, $value = $line -split '=', 2; $metadata[$key] = $value }
           if ($LASTEXITCODE -ne 0) { throw "'$tag' is not a release tag." }
           $version = $metadata['version']
           $prerelease = $metadata['prerelease'] -eq 'true'
@@ -81,7 +100,7 @@ jobs:
           }
           if ($object.type -ne 'commit' -or $object.sha -notmatch '^[0-9a-f]{40}$') { throw "The tag $tag does not point to a commit." }
           $commit = $object.sha
-          if ((git rev-parse HEAD) -ne $commit) { throw "The checked-out tag is not $commit." }
+          if ((git -C release rev-parse HEAD) -ne $commit) { throw "The checked-out tag is not $commit." }
           $runs = gh run list --workflow release.yml --commit $commit --event push --status success --json headBranch,headSha
           if ($LASTEXITCODE -ne 0) { throw 'Reading the release workflow runs failed.' }
           if (-not ($runs | ConvertFrom-Json | Where-Object { $_.headBranch -ceq $tag -and $_.headSha -eq $commit })) {
@@ -92,60 +111,42 @@ jobs:
           $dir = 'artifacts/npm-publish'
           gh release download $tag --dir $dir
           if ($LASTEXITCODE -ne 0) { throw 'Downloading the release assets failed.' }
-          node tools/release/release-assets.mjs verify $version $dir
+          node release/tools/release/release-assets.mjs verify $version $dir
           if ($LASTEXITCODE -ne 0) { throw "The assets of $tag failed verification." }
           $file = "lubomirklimes-character-runtime-$version.tgz"
 
-          # A version that is already on the registry fails here, and npm publish would also refuse it. The package exists (Trusted
-          # Publishing is configured on it), so any registry failure stops the publication. npm view prints a lone version as a string.
-          $errors = Join-Path $env:RUNNER_TEMP npm-view-versions.err
-          $listed = npm view @lubomirklimes/character-runtime versions --json --registry https://registry.npmjs.org/ 2> $errors
-          if ($LASTEXITCODE -ne 0) { throw "Reading the published versions failed: $((Get-Content $errors -Raw) + ($listed -join "`n"))" }
-          $versions = @(($listed -join "`n") | ConvertFrom-Json)
-          if ($versions.Count -eq 0 -or ($versions | Where-Object { $_ -isnot [string] })) { throw "Unexpected registry response: $listed" }
-          if ($versions -ccontains $version) { throw "@lubomirklimes/character-runtime@$version is already published." }
-
-          $sha512 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes("$dir/$file")))
           "path=./$dir/$file" >> $env:GITHUB_OUTPUT
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "integrity=sha512-$sha512" >> $env:GITHUB_OUTPUT
-          "dist-tag=$($metadata['dist-tag'])" >> $env:GITHUB_OUTPUT
-          "Publishing $file from $tag at $commit with the dist-tag $($metadata['dist-tag'])" >> $env:GITHUB_STEP_SUMMARY
+          "Validated $file from $tag at $commit (dist-tag $($metadata['dist-tag']))" >> $env:GITHUB_STEP_SUMMARY
           # Every failure above threw; the runner would otherwise turn the exit code of the last native command into the step's result.
           exit 0
-      # All checks precede publication. Authentication is Trusted Publishing: npm exchanges this job's OIDC token for a short-lived
-      # publish credential; from a public repository it also attaches a provenance attestation of this workflow run. Stable versions go
-      # to `latest`, prereleases to `preview`, never to `latest`.
-      - name: Publish the validated package
-        env:
-          PACKAGE_PATH: ${{ steps.package.outputs.path }}
-          DIST_TAG: ${{ steps.package.outputs.dist-tag }}
+      # npm Trusted Publishing needs npm 11.5.1 or later; managing dist-tags through it needs 11.21.0 or later on npm 11, or 12.2.0 or
+      # later. An older npm of the Node.js image is replaced by a pinned release.
+      - name: Prepare npm for Trusted Publishing
         run: |
-          npm publish $env:PACKAGE_PATH --access public --tag $env:DIST_TAG --ignore-scripts --registry https://registry.npmjs.org/
-          if ($LASTEXITCODE -ne 0) { throw 'npm publish failed.' }
-      # The registry serves exactly the published archive under the selected dist-tag (the registry may take a moment to update).
-      - name: Verify the published package
-        env:
-          RELEASE_VERSION: ${{ steps.package.outputs.version }}
-          INTEGRITY: ${{ steps.package.outputs.integrity }}
-          DIST_TAG: ${{ steps.package.outputs.dist-tag }}
-        run: |
-          # One query for the version's integrity and the dist-tags. Until the registry has caught up it may answer E404 or the old
-          # dist-tag; those attempts are retried, and only a matching answer ends the step successfully.
-          $spec = "@lubomirklimes/character-runtime@$env:RELEASE_VERSION"
-          for ($attempt = 1; ; $attempt++) {
-            $listed = npm view $spec dist.integrity dist-tags --json --registry https://registry.npmjs.org/ 2> $null
-            $code = $LASTEXITCODE
-            $integrity = $null; $tagged = $null
-            if ($code -eq 0) {
-              try {
-                $view = ($listed -join "`n") | ConvertFrom-Json -AsHashtable
-                $integrity = $view['dist.integrity']; $tagged = $view['dist-tags'][$env:DIST_TAG]
-              } catch { }
-            }
-            if ($integrity -ceq $env:INTEGRITY -and $tagged -ceq $env:RELEASE_VERSION) { break }
-            if ($attempt -ge 10) { throw "The registry serves $spec as '$integrity' with $env:DIST_TAG = '$tagged' (npm exit $code); expected $env:INTEGRITY." }
-            Start-Sleep -Seconds 15
+          function Test-OidcDistTag([string] $v) {
+            $c = [version]($v.Trim() -replace '-.*$', '')
+            ($c.Major -eq 11 -and $c -ge [version]'11.21.0') -or ($c.Major -ge 12 -and $c -ge [version]'12.2.0')
           }
-          "Published $spec ($env:INTEGRITY) as $env:DIST_TAG" >> $env:GITHUB_STEP_SUMMARY
+          $npm = npm --version
+          if ($LASTEXITCODE -ne 0) { throw 'npm is not available.' }
+          if (-not (Test-OidcDistTag $npm)) {
+            npm install --global npm@11.21.3 --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "Updating npm $npm failed." }
+            $npm = npm --version
+          }
+          if (-not (Test-OidcDistTag $npm)) { throw "npm $npm cannot manage dist-tags through Trusted Publishing." }
+          "npm $npm" >> $env:GITHUB_STEP_SUMMARY
+          exit 0
+      # All checks precede any registry change, and the step is safe to rerun: a version that is not on npm is published under its
+      # dist-tag (stable `latest`, prerelease `preview`); a version that is already there must match the archive's SHA-512 integrity
+      # and is not published again; the dist-tag is added only when it is missing or points to an older version, and never moved back.
+      # Every change is confirmed on the registry. Authentication is Trusted Publishing: npm exchanges this job's OIDC token for
+      # short-lived credentials; from a public repository the publication carries a provenance attestation of this workflow run.
+      - name: Publish to npm or confirm the published release
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+        run: |
+          node workflow/tools/release/npm-publish.mjs $env:RELEASE_TAG $env:PACKAGE_PATH
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing to npm failed; the log above says which step. A rerun completes an interrupted publication.' }
           exit 0
