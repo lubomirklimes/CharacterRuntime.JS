@@ -2,15 +2,20 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checkSuiteGranularity, runSuite } from '../tools/conformance/runner.js';
 import { hash, serialize } from '../tools/conformance/canonical.js';
-import { AUTHORITATIVE, runSuites, scriptSuiteRunner, packScriptChecker, type SuiteOutcome } from '../tools/conformance/suites.js';
+import {
+  AUTHORITATIVE, runSuites, scriptSuiteRunner, packScriptChecker, packScriptResourcesRunner, type SuiteOutcome,
+} from '../tools/conformance/suites.js';
 import { conformancePath } from './helpers/inputs.js';
 
 const read = (path: string) => new Uint8Array(readFileSync(conformancePath(path)));
 
-/** The fixtures whose failure is explained by a missing hook (the CharacterScript checker of the pack bridge). */
+/** The pack bridge hooks (its CharacterScript checker and its script loading) are both set. */
+const packBridge = packScriptChecker !== undefined && packScriptResourcesRunner !== undefined;
+
+/** The fixtures whose failure is not explained by a missing hook of the pack bridge. */
 function unexplainedFailures(o: SuiteOutcome): string[] {
   const dependent = new Set(o.fixtures.filter((f) => !f.pass && serialize(f.actual) === '{"runnerError":"script-checker"}').map((f) => f.id));
-  return o.failures.filter((f) => !(packScriptChecker === undefined && dependent.has(f.id))).map((f) => `${f.id}: ${f.difference}`);
+  return o.failures.filter((f) => !(!packBridge && dependent.has(f.id))).map((f) => `${f.id}: ${f.difference}`);
 }
 
 describe('shared conformance suite', () => {
@@ -73,14 +78,14 @@ describe('CharacterPack conformance suite', () => {
       expect(o!.manifestSuiteSha256).toBe(AUTHORITATIVE.pack.suiteSha256);
       expect(o!.expectedSuiteSha256).toBe(AUTHORITATIVE.pack.suiteSha256);
       expect(unexplainedFailures(o!)).toEqual([]);
-      if (packScriptChecker !== undefined) {
-        // With the CharacterScript checker every fixture passes and the digest is the published one.
+      if (packBridge) {
+        // With the pack bridge every fixture passes and the digest is the published one.
         expect(o!.problems).toEqual([]);
         expect(o!.suiteSha256).toBe(AUTHORITATIVE.pack.suiteSha256);
       } else {
-        // Without it only the P05 fixtures that actually check a script fail; the rest pass.
-        expect(o!.failures.every((f) => f.id.startsWith('P05-'))).toBe(true);
-        expect(o!.passed).toBe(240);
+        // Without it only the P05 and P07 fixtures that need the bridge fail; the rest pass (tests/pack/conformance.test.ts).
+        expect(o!.failures.every((f) => f.id.startsWith('P05-') || f.id.startsWith('P07-'))).toBe(true);
+        expect(o!.passed).toBe(249);
       }
     });
   }

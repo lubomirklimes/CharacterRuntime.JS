@@ -38,7 +38,9 @@ function scriptResource(entry: PackResourceEntry, read: () => Uint8Array): Scrip
  * Running scripts from an opened package (CharacterPack.md §12.2): the bridge reads a script variant, refuses a package that requires a
  * newer CharacterScript level (`script-unsupported`, CP §14, without parsing), parses the verified text and builds the CharacterScript
  * resolver (CharacterScript.md §8.1, §10.3) over the package: `LoadCharacter` opens the package's characters, `LoadResource` and
- * `LoadResString` read its resources with the language selection of CP §9 for the running variant's language.
+ * `LoadResString` read its resources with the language selection of CP §9 for the running variant: a variant in language L selects with
+ * `[L]` only (then the neutral variant, then the package's `languages`), so it gets the variants deep validation describes for it
+ * (CP §12.1); the language-neutral variant selects with the host's preferences (null: the package's `languages`).
  *
  * Statements run synchronously inside the script host's `advance`, so the resolver is synchronous. A package opened from a synchronous
  * input is read lazily, at first use; for a package opened from an asynchronous input (a `Blob`), `loadScriptAsync` reads the characters
@@ -53,10 +55,11 @@ export const PackScripts = {
 
   /**
    * The resolver of a script running from `pack` (CP §12.2), reading lazily (a package opened from a synchronous input). `languages` is the
-   * language preference list of the running variant: for a variant in language L, L first; for the language-neutral variant, the host's
-   * preferences (null: the package's `languages`, CP §9). An unknown or unopenable character resolves to nothing (CS §8.1: error 1031); an
-   * unknown resource to nothing (CS §10.3: error 1040). A resource's bytes are read and verified at its first use; an entry that fails its
-   * integrity or content check, or a package closed before that use, is error 1042 then (CP §10.2). The resolver keeps the package alive.
+   * language preference list of the running variant (CP §9, *Scripts from a package*): for a variant in language L, `[L]` only; for the
+   * language-neutral variant, the host's preferences (null: the package's `languages`). An unknown or unopenable character resolves to
+   * nothing (CS §8.1: error 1031); an unknown resource to nothing (CS §10.3: error 1040). A resource's bytes are read and verified at its
+   * first use; an entry that fails its integrity or content check, or a package closed before that use, is error 1042 then (CP §10.2). The
+   * resolver keeps the package alive.
    */
   createResolver(pack: CharacterPack, languages: readonly string[] | null = null): ScriptResolver {
     return {
@@ -99,7 +102,7 @@ export const PackScripts = {
     const read = pack.readScript(id, languages);
     const parsed = parseVariant(read, limits);
     if (parsed instanceof PackScriptLoadResult) return parsed;
-    const preferences = runningPreferences(pack, read.language, languages);
+    const preferences = runningPreferences(read.language, languages);
     return new PackScriptLoadResult(read.entry, read.language, parsed.tree, PackScripts.createResolver(pack, preferences), parsed.diagnostics, null,
       describeCharacters(pack, (cid) => pack.openCharacter(cid).source), describeResources(pack, read.language));
   },
@@ -118,7 +121,7 @@ export const PackScripts = {
     const read = await pack.readScriptAsync(id, languages);
     const parsed = parseVariant(read, limits);
     if (parsed instanceof PackScriptLoadResult) return parsed;
-    const preferences = runningPreferences(pack, read.language, languages);
+    const preferences = runningPreferences(read.language, languages);
     const facts = CharacterScript.inspect(parsed.tree);
     const sources = new Map<string, CharacterSource | null>();
     for (const c of pack.characters) {
@@ -171,9 +174,13 @@ function parseVariant(read: PackScriptResult, limits: ScriptLimits | null): { tr
   return { tree: parsed.tree, diagnostics: parsed.diagnostics };
 }
 
-/** The running variant's language comes first; the host's preferences (or the package's languages) follow (CP §9, §12.2). */
-function runningPreferences(pack: CharacterPack, language: string | null, languages: readonly string[] | null): readonly string[] | null {
-  return language !== null ? [language, ...(languages ?? pack.manifest.languages)] : languages;
+/**
+ * The preference list of the running variant (CP §9, *Scripts from a package*): a variant in language L resolves with `[L]` only, so it
+ * gets the variants deep validation describes for it (CP §12.1); the language-neutral variant uses the host's preferences (null: the
+ * package's `languages`). Used by `loadScript` and `loadScriptAsync`.
+ */
+function runningPreferences(language: string | null, languages: readonly string[] | null): readonly string[] | null {
+  return language !== null ? [language] : languages;
 }
 
 /** The package's characters as CP §12.1 describes them to the validator: ids with animation and state names. */

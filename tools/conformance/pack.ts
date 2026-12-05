@@ -1,5 +1,6 @@
 // The CharacterPack conformance suite (Conformance.md §12, §14): `pack-open`, `pack-read` and `pack-validate` fixtures executed through
-// the public CharacterPack API. Expected failures are results (`{"error": code}`, diagnostics); the runner adds no behavior.
+// the public CharacterPack API, and `pack-script-resources` (§14.5) through the pack bridge, which the caller supplies
+// ({@link PackSuiteOptions.scriptResources}). Expected failures are results (`{"error": code}`, diagnostics); the runner adds no behavior.
 import {
   CharacterPack, PackVersion, type PackDiagnostic, type PackLimits, type PackOpenResult, type PackScriptChecker, type PackValidationLevel,
   type PackValidationReport, DEFAULT_PACK_LIMITS,
@@ -23,10 +24,31 @@ export interface PackSuiteOptions {
    * if the pack actually asks it to check a script; such fixtures are listed in {@link PackSuiteResult.checkerDependent}.
    */
   readonly scriptChecker?: (supportedVersion: PackVersion) => PackScriptChecker;
+  /**
+   * The `pack-script-resources` kind (CF §14.5) through the pack bridge (CharacterPack.md §12.2), which this module does not import.
+   * Without it those fixtures fail (`{"runnerError": "script-checker"}`) and are listed in {@link PackSuiteResult.checkerDependent}.
+   */
+  readonly scriptResources?: PackScriptResourcesRunner;
   /** `sync` (default): `CharacterPack.open` and the synchronous reads; `async`: `openAsync` over an asynchronous input (Blob-like
    * random access) and the `…Async` reads. */
   readonly mode?: 'sync' | 'async';
 }
+
+/** The input of a `pack-script-resources` fixture (CF §14.5), decoded and checked. */
+export interface PackScriptResourcesRequest {
+  readonly script: string;
+  /** The host's preferred tags; null when the host passes none. */
+  readonly languages: readonly string[] | null;
+  readonly resources: readonly string[];
+  /** The `advance` target of the run in milliseconds; null without `run`. */
+  readonly advance: number | null;
+}
+
+/**
+ * Loads a script from the opened package with the pack bridge and returns the result of CF §14.5. `mode` is the suite's mode: `async`
+ * loads with the bridge's asynchronous path (`loadScriptAsync`). The package stays open until the returned promise settles.
+ */
+export type PackScriptResourcesRunner = (pack: CharacterPack, request: PackScriptResourcesRequest, mode: 'sync' | 'async') => Value | Promise<Value>;
 
 export interface PackFixtureResult {
   readonly id: string;
@@ -36,7 +58,10 @@ export interface PackFixtureResult {
   readonly sha256: string;
   readonly actual: Value;
   readonly difference: string | null;
-  /** True when the pack asked the script checker to check a script but no checker was supplied. */
+  /**
+   * True when the fixture needs the pack bridge but it was not supplied: the pack asked the script checker to check a script and no
+   * checker was supplied, or a `pack-script-resources` fixture ran without {@link PackSuiteOptions.scriptResources}.
+   */
   readonly needsScriptChecker: boolean;
   /** The message of an unexpected exception (`runnerError: exception`), for diagnosis. */
   readonly exception: string | null;
@@ -49,7 +74,7 @@ export interface PackSuiteResult {
   readonly suiteSha256: string;
   readonly expectedSuiteSha256: string;
   readonly manifestSuiteSha256: string;
-  /** Ids of the fixtures that need a real script checker (see {@link PackSuiteOptions.scriptChecker}). */
+  /** Ids of the fixtures that need the pack bridge (see {@link PackSuiteOptions.scriptChecker}, {@link PackSuiteOptions.scriptResources}). */
   readonly checkerDependent: readonly string[];
 }
 
@@ -138,6 +163,7 @@ class MissingChecker implements PackScriptChecker {
 /** Executes pack fixtures through the public API (synchronously or asynchronously). */
 class PackSession {
   missing: MissingChecker | null = null;
+  missingBridge = false;
   constructor(private readonly readFile: PackFileReader, private readonly options: PackSuiteOptions, private readonly inputFiles: ReadonlyMap<string, string>) {}
 
   private get async(): boolean {
@@ -149,6 +175,7 @@ class PackSession {
       case 'pack-open': return this.open(input);
       case 'pack-read': return this.read(input);
       case 'pack-validate': return this.validate(input);
+      case 'pack-script-resources': return this.scriptResources(input);
       default: throw new ConformanceError('fixture-kind', 'Unknown fixture kind: ' + kind);
     }
   }
@@ -268,6 +295,39 @@ class PackSession {
       }),
     };
   }
+
+  private async scriptResources(input: Obj): Promise<Value> {
+    members(input, 'pack-script-resources', 'archive', 'archiveSha256', 'mutations', 'limits', 'script', 'languages', 'resources', 'run');
+    const script = text(input, 'script');
+    let languages: string[] | null = null;
+    if ('languages' in input) {
+      const list = input['languages'];
+      if (!Array.isArray(list) || !list.every((l) => typeof l === 'string')) throw new ConformanceError('fixture', "'languages' lists language tags.");
+      languages = list as string[];
+    }
+    const ids = input['resources'];
+    if (!Array.isArray(ids) || !ids.every((i) => typeof i === 'string')) throw new ConformanceError('fixture', "'resources' lists resource ids.");
+    let advance: number | null = null;
+    if ('run' in input) {
+      const run = input['run'];
+      const ms = isObj(run) && Object.keys(run).length === 1 ? run['advance'] : undefined;
+      if (typeof ms !== 'number' || !Number.isInteger(ms) || ms < 0) throw new ConformanceError('fixture', `'run' is {"advance": milliseconds}.`);
+      advance = ms;
+    }
+    const runner = this.options.scriptResources;
+    if (!runner) {
+      this.missingBridge = true;
+      throw new ConformanceError('script-checker', 'The fixture needs the pack bridge (CharacterScript), and none was supplied.');
+    }
+    const opened = await this.openArchive(input);
+    const pack = opened.pack;
+    if (!pack) return error(opened.error!);
+    try {
+      return await runner(pack, { script, languages, resources: ids as string[], advance }, this.async ? 'async' : 'sync');
+    } finally {
+      pack.close();
+    }
+  }
 }
 
 /** Stable ordinal sort by a list of keys (null before any string). */
@@ -317,7 +377,7 @@ export async function runPackFixture(fixtureBytes: Uint8Array, readFile: PackFil
   if (difference === null && hash(expected) !== expectedSha256) difference = '$: expectedSha256 does not match the expected value of the fixture file';
   return {
     id, group, pass: difference === null, expectedSha256, sha256: actualSha256, actual, difference,
-    needsScriptChecker: session.missing?.called ?? false, exception,
+    needsScriptChecker: (session.missing?.called ?? false) || session.missingBridge, exception,
   };
 }
 

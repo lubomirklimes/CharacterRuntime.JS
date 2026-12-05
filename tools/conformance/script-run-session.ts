@@ -10,7 +10,7 @@ import {
 } from '../../src/index.js';
 import {
   ScriptBindings, ScriptHost, ScriptHostCall, ScriptHostMisuseError, ScriptHostObject, ScriptResource, ScriptResourceError, CharacterScript,
-  type ScriptEvent, type ScriptHostExecution, type ScriptHostInstance, type ScriptValue,
+  type ScriptCreateResult, type ScriptEvent, type ScriptHostExecution, type ScriptHostInstance, type ScriptInstanceOptions, type ScriptValue,
 } from '../../src/script/index.js';
 import { checkContent } from '../../src/pack/content-checks.js';
 import { ConformanceError, milli, serialize, sha256, type Value } from './canonical.js';
@@ -22,6 +22,9 @@ import {
   type Obj,
 } from './script-kinds.js';
 import { fromTyped, toTyped } from './typed-values.js';
+
+/** Creates the instance of a `scriptCreate` step on the session's script host (see the `ScriptRunSession` constructor). */
+export type ScriptInstanceFactory = (host: ScriptHost, bindings: ScriptBindings, options: ScriptInstanceOptions) => ScriptCreateResult;
 
 /** The variants of the four-granularity rule (Conformance.md §13.6). */
 export type ScriptRunVariant = 'as-written' | 'step10' | 'step70' | 'oracle';
@@ -81,7 +84,12 @@ export class ScriptRunSession {
   private loadingName: string | null = null;
   private runnerError: unknown = null;
 
-  constructor(private readonly input: Obj, private readonly named: NamedInput, private readonly variant: ScriptRunVariant) {
+  /**
+   * @param createInstance creates the instance of a `scriptCreate` step instead of parsing `source`: the pack bridge's `createInstance` for
+   *   `pack-script-resources` (CF §14.5). Undefined for `script-run`.
+   */
+  constructor(private readonly input: Obj, private readonly named: NamedInput, private readonly variant: ScriptRunVariant,
+    private readonly createInstance?: ScriptInstanceFactory) {
     this.multi = listOrEmpty(input, 'steps').some((s) => isObj(s) && 'instance' in s);
   }
 
@@ -404,13 +412,18 @@ export class ScriptRunSession {
     // statementsPerAdvance sets the script host's per-advance budget (CF §13.1), not an instance limit
     const members = step['limits'];
     if (isObj(members) && 'statementsPerAdvance' in members) this.scriptHost.setAdvanceBudget(advanceBudget(step));
-    const parsed = CharacterScript.parse(source(this.input), limits ?? undefined);
-    if (!parsed.tree || !parsed.success) {
-      const codes = [...new Set(parsed.diagnostics.filter((d) => d.isError).map((d) => d.code))].sort();
-      this.calls.push({ step: index, op: 'scriptCreate', refused: codes });
-      return;
+    const options: ScriptInstanceOptions = { seed: int(step, 'seed', 0), limits };
+    let result: ScriptCreateResult;
+    if (this.createInstance) result = this.createInstance(this.scriptHost, this.createBindings(), options);
+    else {
+      const parsed = CharacterScript.parse(source(this.input), limits ?? undefined);
+      if (!parsed.tree || !parsed.success) {
+        const codes = [...new Set(parsed.diagnostics.filter((d) => d.isError).map((d) => d.code))].sort();
+        this.calls.push({ step: index, op: 'scriptCreate', refused: codes });
+        return;
+      }
+      result = this.scriptHost.createInstance(parsed.tree, this.createBindings(), options);
     }
-    const result = this.scriptHost.createInstance(parsed.tree, this.createBindings(), { seed: int(step, 'seed', 0), limits });
     const instance = result.instance;
     if (!instance) {
       this.calls.push({ step: index, op: 'scriptCreate', refused: [...result.refusals] });

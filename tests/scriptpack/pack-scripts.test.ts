@@ -271,3 +271,102 @@ End Sub
     expect(loaded.createInstance(rig.host, new ScriptBindings().bindCharacter('helper', rig.agent('helper'))).succeeded).toBe(false);
   });
 });
+
+// CP §9 "Scripts from a package": a variant in language L resolves LoadResource / LoadResString with the preference list [L] only (then
+// the neutral variant, then the package's `languages`), the same variants deep validation describes for it (CP §12.1); the
+// language-neutral variant uses the host's preferences, or the package's `languages` when the host passes none.
+describe('PackScripts resource language selection', () => {
+  const STORY = `Version 1.0
+Event Said(ByVal Greeting As String, ByVal Title As String)
+Public Sub Main()
+    Dim V As Resource
+    Set V = LoadResource("voice")
+    RaiseEvent Said(LoadResString("greeting"), LoadResString("title"))
+End Sub
+`;
+
+  /** A script `story` in `scriptLanguage` (null: neutral); `greeting` and `voice` neutral (unless `noNeutral`) and in the other languages. */
+  function storyPackage(options: { languages: string; scriptLanguage: string | null; noNeutral?: boolean; others?: string[] }): Uint8Array {
+    const p = new TestPack(TestPack.baseManifest(options.languages));
+    p.script('story', STORY, options.scriptLanguage === null ? {} : { language: options.scriptLanguage });
+    p.resource('title', 'text/plain', enc('Příběh'), { language: 'cs' });
+    if (!options.noNeutral) {
+      p.resource('greeting', 'text/plain', enc('Hi (neutral)'));
+      p.resource('voice', 'audio/mpeg', mp3(50), { durationMs: 1800 });
+    }
+    for (const [i, language] of (options.others ?? ['en']).entries()) {
+      p.resource('greeting', 'text/plain', enc(`Hello (${language})`), { language });
+      p.resource('voice', 'audio/mpeg', mp3(25 + i), { language, durationMs: (25 + i) * 36 });
+    }
+    return p.build();
+  }
+
+  type Picked = [id: string, language: string | null, durationMs: number | null];
+  const picked = (loaded: PackScriptLoadResult): Picked[] => ['greeting', 'title', 'voice'].map((id) => {
+    const r = loaded.resolver!.resources!(id)!;
+    return [id, r.language, r.durationMs];
+  });
+  const described = (loaded: PackScriptLoadResult): Picked[] =>
+    [...loaded.resourceDescriptions!].sort((a, b) => (a.id < b.id ? -1 : 1)).map((r) => [r.id, r.language ?? null, r.durationMs ?? null]);
+
+  /** Loads `story` through both bridge paths (synchronous input, then a Blob) and checks that they agree. */
+  async function load(bytes: Uint8Array, languages: readonly string[] | null): Promise<PackScriptLoadResult> {
+    const loaded = PackScripts.loadScript(open(bytes), 'story', languages);
+    expect(loaded.succeeded, JSON.stringify(loaded.error)).toBe(true);
+    const asyncPack = (await CharacterPack.openAsync(new Blob([bytes as BlobPart]))).pack!;
+    const loadedAsync = await PackScripts.loadScriptAsync(asyncPack, 'story', languages);
+    expect(loadedAsync.language).toBe(loaded.language);
+    expect(picked(loadedAsync)).toEqual(picked(loaded));
+    expect(described(loadedAsync)).toEqual(described(loaded));
+    for (const id of ['greeting', 'title', 'voice'])
+      expect(loadedAsync.resolver!.resources!(id)!.readBytes()).toEqual(loaded.resolver!.resources!(id)!.readBytes());
+    return loaded;
+  }
+
+  const NEUTRAL: Picked[] = [['greeting', null, null], ['title', 'cs', null], ['voice', null, 1800]];
+
+  it.each([['no host preferences', null], ['[cs, en]', ['cs', 'en']], ['[en]', ['en']]] as const)(
+    'resolves a cs script with [cs] only, the neutral variants before en (%s)', async (_, languages) => {
+      const loaded = await load(storyPackage({ languages: 'en,cs', scriptLanguage: 'cs' }), languages);
+      expect(loaded.language).toBe('cs');
+      expect(picked(loaded)).toEqual(NEUTRAL);
+      expect(picked(loaded)).toEqual(described(loaded)); // what runs is what deep validation describes (CP §12.1)
+    });
+
+  it('falls back to the package languages for a variant without a neutral resource, ignoring the host', async () => {
+    const loaded = await load(storyPackage({ languages: 'de,en,cs', scriptLanguage: 'cs', noNeutral: true, others: ['en', 'de'] }), ['en']);
+    expect(loaded.language).toBe('cs');
+    expect(picked(loaded)).toEqual([['greeting', 'de', null], ['title', 'cs', null], ['voice', 'de', 26 * 36]]);
+    expect(picked(loaded)).toEqual(described(loaded));
+  });
+
+  it('truncates a regional variant language (cs-CZ selects cs)', async () => {
+    const loaded = await load(storyPackage({ languages: 'en,cs,cs-CZ', scriptLanguage: 'cs-CZ' }), ['en']);
+    expect(loaded.language).toBe('cs-CZ');
+    expect(picked(loaded)).toEqual(NEUTRAL);
+    expect(picked(loaded)).toEqual(described(loaded));
+  });
+
+  it('resolves a neutral script with the host preferences, or the package languages without them', async () => {
+    const bytes = storyPackage({ languages: 'en,cs', scriptLanguage: null });
+    const en: Picked[] = [['greeting', 'en', null], ['title', 'cs', null], ['voice', 'en', 900]];
+    const host = await load(bytes, ['en']);
+    expect(host.language).toBeNull();
+    expect(picked(host)).toEqual(en);
+    expect(picked(await load(bytes, ['de']))).toEqual(NEUTRAL); // no de: the neutral variant before the package languages
+    expect(picked(await load(bytes, null))).toEqual(en); // the package's languages: en
+  });
+
+  it('runs a localized script with the resources it was validated with', () => {
+    const loaded = PackScripts.loadScript(open(storyPackage({ languages: 'en,cs', scriptLanguage: 'cs' })), 'story', ['en']);
+    const rig = newRig();
+    const created = loaded.createInstance(rig.host);
+    expect(created.succeeded, created.refusals.join(', ') + ' ' + created.diagnostics.map(String).join('; ')).toBe(true);
+    const said: string[] = [];
+    created.instance!.onEventRaised = (e) => said.push(e.arguments.map((a) => a.stringValue).join(' | '));
+    const execution = created.instance!.run().get();
+    rig.advance(0);
+    expect(execution.state, String(execution.error)).toBe('completed');
+    expect(said).toEqual(['Hi (neutral) | Příběh']);
+  });
+});

@@ -4,6 +4,7 @@
 import { runSuite, type FileReader } from './runner.js';
 import { runPackSuite, type PackSuiteOptions } from './pack.js';
 import { runScriptSuite, scriptPackCheckerFactory } from './script-suite.js';
+import { packScriptResources } from './pack-script-resources.js';
 import type { Value } from './canonical.js';
 
 /** The suites a run can select; `runtime-1.0` is the frozen baseline C1–C14 of the runtime suite (Conformance.md §2.1). */
@@ -18,7 +19,7 @@ export const AUTHORITATIVE: Readonly<Record<SuiteName, { readonly fixtures: numb
   runtime: { fixtures: 430, suiteSha256: '1ad305cb5a4676cfa3b58072afb8309862804fb7e0681cfb0e23b1b3816e8680' },
   'runtime-1.0': { fixtures: 371, suiteSha256: '9c0f5d4dda9b8fb821fe5c079517816471fc1d15201810abf4230e733b6cb320' },
   script: { fixtures: 354, suiteSha256: 'a19f5c23ab5c0b37e5a44a42d84011953084d51ef01ea2a76202eab50c9b32c8' },
-  pack: { fixtures: 259, suiteSha256: 'dd720b4b6e38f531e5e5e5098d75d337c0d7c3d2d91fe4c00488d70c8f30cfd9' },
+  pack: { fixtures: 272, suiteSha256: 'fbe20260e3599d9030d6d2d4cd5ae4da1ad0ea688b562350cafe4be90dfe4079' },
 };
 
 /** One fixture of any suite, as the result files list it (Conformance.md §8). */
@@ -53,6 +54,12 @@ export const scriptSuiteRunner: ScriptSuiteRunner | null = (readFile, filter) =>
  */
 export const packScriptChecker: PackSuiteOptions['scriptChecker'] = scriptPackCheckerFactory;
 
+/**
+ * The pack bridge runner of the pack suite's `pack-script-resources` fixtures (CF §14.5): `PackScripts.loadScript` in the synchronous
+ * mode, `loadScriptAsync` in the asynchronous one.
+ */
+export const packScriptResourcesRunner: PackSuiteOptions['scriptResources'] = packScriptResources;
+
 export type PackMode = 'sync' | 'async';
 
 export interface SuiteRunOptions {
@@ -64,6 +71,8 @@ export interface SuiteRunOptions {
   readonly scriptRunner?: ScriptSuiteRunner | null;
   /** Overrides {@link packScriptChecker}. */
   readonly packChecker?: PackSuiteOptions['scriptChecker'];
+  /** Overrides {@link packScriptResourcesRunner}. */
+  readonly packScriptResources?: PackSuiteOptions['scriptResources'];
 }
 
 /** The verdict of one suite run. */
@@ -180,11 +189,14 @@ export async function runSuites(readFile: FileReader, suites: readonly SuiteName
   }
   if (suites.includes('pack')) {
     const checker = options.packChecker === undefined ? packScriptChecker : options.packChecker;
+    const bridge = options.packScriptResources === undefined ? packScriptResourcesRunner : options.packScriptResources;
     for (const mode of options.packModes ?? ['sync', 'async']) {
-      const opts: PackSuiteOptions = { mode, ...(select ? { filter: select } : {}), ...(checker ? { scriptChecker: checker } : {}) };
+      const opts: PackSuiteOptions = {
+        mode, ...(select ? { filter: select } : {}), ...(checker ? { scriptChecker: checker } : {}), ...(bridge ? { scriptResources: bridge } : {}),
+      };
       const result = await runPackSuite(readFile, opts);
       const notes = result.checkerDependent.length > 0
-        ? [`${result.checkerDependent.length} fixture(s) need the CharacterScript checker (packScriptChecker hook not set): ${result.checkerDependent.join(', ')}`]
+        ? [`${result.checkerDependent.length} fixture(s) need the pack bridge (packScriptChecker / packScriptResourcesRunner hook not set): ${result.checkerDependent.join(', ')}`]
         : [];
       outcomes.push(judge(`pack (${mode})`, 'pack', result, complete, manifestCount(readFile, 'pack/manifest.json'), notes));
     }

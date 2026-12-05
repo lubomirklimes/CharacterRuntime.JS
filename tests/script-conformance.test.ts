@@ -1,11 +1,12 @@
 // The CharacterScript conformance suite (Conformance.md §12, §13) through the production script host, and the CharacterPack suite with
-// the CharacterScript checker of the pack bridge (CF §14.4): every fixture, the published counts and digests, the four-granularity rule
+// the pack bridge (its CharacterScript checker, CF §14.4, and its script loading, CF §14.5): every fixture, the published counts and digests, the four-granularity rule
 // (§13.6), and digests computed from the actual results.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { hash, sha256Text, type Value } from '../tools/conformance/canonical.js';
 import { runPackSuite } from '../tools/conformance/pack.js';
+import { packScriptResources } from '../tools/conformance/pack-script-resources.js';
 import { base64 } from '../tools/conformance/script-kinds.js';
 import { runScriptFixture, runScriptSuite, scriptPackCheckerFactory, scriptResultDocument } from '../tools/conformance/script-suite.js';
 import { AUTHORITATIVE } from '../tools/conformance/suites.js';
@@ -98,13 +99,15 @@ describe('CharacterScript conformance suite', () => {
   });
 });
 
-describe('CharacterPack conformance suite with the CharacterScript checker', () => {
-  it.each(['sync', 'async'] as const)('passes all 259 fixtures (%s)', async (mode) => {
-    const result = await runPackSuite(read, { mode, scriptChecker: scriptPackCheckerFactory });
+describe('CharacterPack conformance suite with the pack bridge', () => {
+  // async: pack-script-resources loads with PackScripts.loadScriptAsync, sync with loadScript
+  it.each(['sync', 'async'] as const)('passes all 272 fixtures (%s)', async (mode) => {
+    const result = await runPackSuite(read, { mode, scriptChecker: scriptPackCheckerFactory, scriptResources: packScriptResources });
     expect(result.fixtures.filter((f) => !f.pass).map((f) => `${f.id}: ${f.difference}`)).toEqual([]);
     expect(result.checkerDependent).toEqual([]);
-    expect([result.fixtures.length, result.passed]).toEqual([259, 259]);
-    expect(result.suiteSha256).toBe('dd720b4b6e38f531e5e5e5098d75d337c0d7c3d2d91fe4c00488d70c8f30cfd9');
+    expect([result.fixtures.length, result.passed]).toEqual([272, 272]);
+    expect(result.fixtures.filter((f) => f.group === 'P07')).toHaveLength(13);
+    expect(result.suiteSha256).toBe('fbe20260e3599d9030d6d2d4cd5ae4da1ad0ea688b562350cafe4be90dfe4079');
     expect(result.expectedSuiteSha256).toBe(result.suiteSha256);
     expect(result.manifestSuiteSha256).toBe(result.suiteSha256);
   });

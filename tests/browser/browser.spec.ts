@@ -87,12 +87,12 @@ test('runs the CharacterPack conformance suite in the browser through the built 
   expect(fromBuildSrc).toEqual([]);
   expect(outcomes.map((o) => o.label)).toEqual(['pack (sync)', 'pack (async)']);
   for (const o of outcomes) {
-    // The CharacterScript checker hook (tools/conformance/suites.ts) is set: the run is complete.
-    expect(o.total).toBe(259);
+    // The pack bridge hooks (tools/conformance/suites.ts: the CharacterScript checker and pack-script-resources) are set: the run is complete.
+    expect(o.total).toBe(272);
     expect(o.checkerFailures).toEqual([]);
     expect(o.failures).toEqual([]);
     expect(o.problems).toEqual([]);
-    expect(o.suiteSha256).toBe('dd720b4b6e38f531e5e5e5098d75d337c0d7c3d2d91fe4c00488d70c8f30cfd9');
+    expect(o.suiteSha256).toBe('fbe20260e3599d9030d6d2d4cd5ae4da1ad0ea688b562350cafe4be90dfe4079');
   }
 });
 
