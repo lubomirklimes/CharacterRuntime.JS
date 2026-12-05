@@ -1,0 +1,3 @@
+# Your own character files stay local; only the included demo character is part of the repository.
+*.acs
+!PandaDemo.acs

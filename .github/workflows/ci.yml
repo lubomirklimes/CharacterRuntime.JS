@@ -51,6 +51,13 @@ jobs:
           PLAYWRIGHT_CHANNEL: chrome
       - name: CharacterPlayer.Web production build
         run: npm run player:build
+      # The standalone browser bundles and the portable CharacterPlayer.Simple distribution, which the browser tests run extracted.
+      - name: Standalone bundles and CharacterPlayer.Simple distribution
+        run: npm run sample:dist
+      # Every release asset of the package's version, built and checked as the release workflow does (nothing is uploaded).
+      - name: Release assets (local check)
+        shell: bash
+        run: node tools/release/release-assets.mjs build "$(node -p "require('./package.json').version")" artifacts/release
       # Real-browser tests in the runner's Google Chrome: the SDK, and CharacterPlayer.Web from its static production build. Speech that
       # needs installed voices is skipped where the platform cannot synthesize; every other test, including the scripted speech
       # coordination and conformance in the browser, is mandatory.

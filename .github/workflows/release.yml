@@ -91,6 +91,10 @@ jobs:
         run: npm run pack:check
       - name: CharacterPlayer.Web production build
         run: npm run player:build
+      # The standalone browser bundles (artifacts/standalone) and the portable CharacterPlayer.Simple distribution (artifacts/sample)
+      # with the version applied above; the browser tests below run the extracted sample and the browser distribution's examples.
+      - name: Standalone bundles and CharacterPlayer.Simple distribution
+        run: npm run sample:dist
       # The runner image provides Google Chrome; this installs the system libraries Playwright needs to drive Chromium-based browsers.
       - name: Browser dependencies
         run: npx playwright install-deps chromium
@@ -108,12 +112,19 @@ jobs:
         run: npm run consumers:check
         env:
           PLAYWRIGHT_CHANNEL: chrome
-      # The npm package (npm pack of the build above), the CharacterPlayer.Web static site (with LICENSE and THIRD-PARTY-NOTICES.md) and
-      # SHA256SUMS.txt, then the exact inventory, checksums, package identity, manifest, exports and archive contents are verified.
+      # The npm package (npm pack of the build above), the CharacterPlayer.Web static site (with LICENSE and THIRD-PARTY-NOTICES.md), the
+      # standalone bundles (CharacterRuntime.Browser-<version>.zip), the portable sample (CharacterPlayer.Simple-<version>.zip) and
+      # SHA256SUMS.txt, then the exact inventory, checksums, package identity, manifest, exports, bundle banners and exported API, the
+      # demo character's notice and every archive's contents are verified. A second build must give identical archives.
       - name: Release assets
         run: |
           node tools/release/release-assets.mjs build $env:RELEASE_VERSION artifacts/release
           if ($LASTEXITCODE -ne 0) { throw 'Building or verifying the release assets failed.' }
+          node tools/release/release-assets.mjs build $env:RELEASE_VERSION artifacts/release-again
+          if ($LASTEXITCODE -ne 0) { throw 'Building the release assets a second time failed.' }
+          foreach ($asset in Get-ChildItem artifacts/release -File) {
+            if ((Get-FileHash $asset.FullName).Hash -ne (Get-FileHash (Join-Path artifacts/release-again $asset.Name)).Hash) { throw "$($asset.Name) is not reproducible." }
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets
@@ -127,11 +138,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only the release tooling of the tagged commit (no dependencies, no build): its validator checks the assets before and after upload.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          path: validator
+          persist-credentials: false
+          sparse-checkout: tools/release
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
       - uses: actions/download-artifact@v8
         with:
           name: release-assets
           path: artifacts/release
-      # The build job generated and verified SHA256SUMS.txt: check the transferred files against it (every file listed, nothing else).
+      # The build job generated and verified SHA256SUMS.txt: check the transferred files against it (every file listed, nothing else),
+      # the exact inventory of this version and the contents of every archive.
       - name: Verify the downloaded assets
         working-directory: artifacts/release
         shell: bash
@@ -140,8 +163,9 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --check --strict SHA256SUMS.txt
-          diff <(ls -1 | LC_ALL=C sort) <(printf '%s\n' "CharacterPlayer.Web-$RELEASE_VERSION-web.zip" SHA256SUMS.txt "lubomirklimes-character-runtime-$RELEASE_VERSION.tgz" | LC_ALL=C sort)
+          diff <(ls -1 | LC_ALL=C sort) <(node ../../validator/tools/release/release-assets.mjs assets "$RELEASE_VERSION" | LC_ALL=C sort)
           diff <(ls -1 | grep -vx SHA256SUMS.txt | LC_ALL=C sort) <(cut -c67- SHA256SUMS.txt | LC_ALL=C sort)
+          node ../../validator/tools/release/release-assets.mjs verify "$RELEASE_VERSION" .
       # Only this step accesses GitHub release APIs. A new release stays a draft until every asset is uploaded and verified. A draft left
       # by a failed run is completed; a release that is already published is never changed.
       - name: Create draft, upload and verify all assets, then publish
@@ -176,5 +200,8 @@ jobs:
           sha256sum --check --strict SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw 'The uploaded release assets do not match SHA256SUMS.txt.' }
           Pop-Location
+          node validator/tools/release/release-assets.mjs verify $env:RELEASE_VERSION artifacts/uploaded
+          if ($LASTEXITCODE -ne 0) { throw 'The uploaded release assets failed verification.' }
+          if (Compare-Object (Get-Content artifacts/release/SHA256SUMS.txt) (Get-Content artifacts/uploaded/SHA256SUMS.txt)) { throw 'The uploaded SHA256SUMS.txt differs from the verified one.' }
           gh release edit $tag --draft=false --prerelease=$env:RELEASE_PRERELEASE
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }

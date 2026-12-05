@@ -1,0 +1,25 @@
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+  color: #1f2933;
+  background: #f5f7fa;
+}
+
+main {
+  max-width: 40rem;
+  padding: 3rem 1.5rem;
+  margin: 0 auto;
+}
+
+/* The character's box: fixed to the bottom-right corner, sized by main.js to the character. */
+#character {
+  position: fixed;
+  right: 1.5rem;
+  bottom: 1.5rem;
+  z-index: 1000;
+}
+
+#character canvas {
+  cursor: pointer;
+}

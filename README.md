@@ -23,6 +23,40 @@ its shared conformance suite. Source code: [github.com/lubomirklimes/CharacterRu
 - Web Speech speaks without audio data or visemes, so lip-sync is approximate, and a page has one speech queue: speech of several
   characters is spoken one utterance at a time.
 
+## Distributions
+
+| | For |
+| --- | --- |
+| npm package `@lubomirklimes/character-runtime` | Modern JavaScript and TypeScript applications with a bundler or Node.js. |
+| `character-runtime.min.js` (IIFE, global `CharacterRuntime`) | Ordinary HTML pages with a classic `<script>` tag. |
+| `character-runtime.esm.min.js` (ES module) | Browser modules: `<script type="module">` and `import`. |
+| CharacterPlayer.Simple | A minimal, self-contained page that shows a character in the corner of a website. |
+| CharacterPlayer.Web | The comprehensive reference player: characters, packages, scripts and diagnostics. |
+
+The standalone bundles (readable and minified) are in `CharacterRuntime.Browser-<version>.zip` of each
+[GitHub Release](https://github.com/lubomirklimes/CharacterRuntime.JS/releases) from 1.1.0; they contain the API of the
+`./browser` entry point and need no npm, bundler or CDN. The release also has `CharacterPlayer.Simple-<version>.zip`, which runs
+from any static HTTP server, and `CharacterPlayer.Web-<version>-web.zip`.
+
+```html
+<div id="character" style="position: fixed; right: 24px; bottom: 24px;"></div>
+
+<script src="character-runtime.min.js"></script>
+<script>
+  const box = document.getElementById('character');
+  const host = new CharacterRuntime.BrowserCharacterHost(box);
+
+  host.load('character.acs', { scale: 0.5 }).then((agent) => {
+    box.style.width = `${agent.character.width * 0.5}px`;
+    box.style.height = `${agent.character.height * 0.5}px`;
+    agent.show();
+    host.onPointer((event) => {
+      if (event.type === 'click' && event.opaque) agent.play('Happy');
+    });
+  });
+</script>
+```
+
 ## Installation
 
 ```
@@ -121,6 +155,19 @@ npm run player:preview    # serves that build at http://127.0.0.1:4174/apps/char
 `npm test` includes the player's unit tests; `npm run test:browser` builds the player and runs its browser tests against the static
 build. Characters are not bundled: open local `.acs` files, or load a URL from a server that allows cross-origin requests.
 
+## CharacterPlayer.Simple
+
+[`samples/CharacterPlayer.Simple/`](https://github.com/lubomirklimes/CharacterRuntime.JS/tree/main/samples/CharacterPlayer.Simple)
+is a plain HTML page with the minified standalone bundle and the Panda Demo character, which greets, idles and reacts to clicks.
+
+```
+npm run bundle        # standalone bundles in artifacts/standalone
+npm run sample:dist   # the portable sample in artifacts/sample (folder and ZIP)
+```
+
+The Panda Demo character is not covered by the MIT License; see its
+[CHARACTER.md](https://github.com/lubomirklimes/CharacterRuntime.JS/blob/main/samples/CharacterPlayer.Simple/CHARACTER.md).
+
 ## Conformance
 
 ```
@@ -135,8 +182,9 @@ advances (`due`, `step10`, `step70`, `oracle` or `all`).
 
 Pushing a version tag such as `v1.0.0` (or a prerelease such as `v1.1.0-preview.1`) runs the release workflow: the tag is the
 version, applied to the build workspace only, and after the type check, tests, conformance suite and browser tests a GitHub Release
-receives the npm package, `CharacterPlayer.Web-<version>-web.zip` (the static player) and `SHA256SUMS.txt`, all checked by
-`tools/release/release-assets.mjs`. The workflow **Publish npm**, started manually with the tag of a published release, verifies that
+receives the npm package, `CharacterRuntime.Browser-<version>.zip` (the standalone bundles), `CharacterPlayer.Simple-<version>.zip`,
+`CharacterPlayer.Web-<version>-web.zip` (the static player) and `SHA256SUMS.txt`, all checked by `tools/release/release-assets.mjs`
+(releases before 1.1.0 have only the npm package, the player and the checksums). The workflow **Publish npm**, started manually with the tag of a published release, verifies that
 release's assets and publishes exactly its npm archive through Trusted Publishing: stable versions as `latest`, prereleases as
 `preview`.
 

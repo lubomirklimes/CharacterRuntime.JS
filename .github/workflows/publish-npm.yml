@@ -107,7 +107,9 @@ jobs:
             throw "No successful release workflow run built $tag from $commit."
           }
 
-          # Every asset of the release: the exact inventory, SHA256SUMS.txt, the package identity, manifest and contents, the player.
+          # Every asset of the release: the exact inventory, SHA256SUMS.txt, the package identity, manifest and contents, the player. The
+          # inventory is the one of the tag's own validator: v1.0.0 has the npm archive, the CharacterPlayer.Web zip and SHA256SUMS.txt;
+          # from v1.1.0 also CharacterRuntime.Browser-<version>.zip and CharacterPlayer.Simple-<version>.zip. Only the npm archive is published.
           $dir = 'artifacts/npm-publish'
           gh release download $tag --dir $dir
           if ($LASTEXITCODE -ne 0) { throw 'Downloading the release assets failed.' }

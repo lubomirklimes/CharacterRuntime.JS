@@ -1,6 +1,6 @@
 {
   "name": "@lubomirklimes/character-runtime",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Native TypeScript runtime for animated characters in the Microsoft Agent ACS format.",
   "license": "MIT",
   "author": "Lubomir Klimes",
@@ -67,12 +67,14 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p samples/CharacterPlayer.Web/tsconfig.json",
     "test": "vitest run",
     "conformance": "tsc -p tsconfig.tools.json && node build/tools/conformance/cli.js",
-    "test:browser": "npm run build && npm run player:build && tsc -p tsconfig.tools.json && playwright test",
+    "test:browser": "npm run build && npm run player:build && npm run sample:dist && tsc -p tsconfig.tools.json && playwright test",
     "pack:check": "npm run build && node tools/check-package.mjs",
     "player": "vite --config samples/CharacterPlayer.Web/vite.config.ts",
     "player:build": "vite build --config samples/CharacterPlayer.Web/vite.config.ts",
     "player:preview": "node samples/CharacterPlayer.Web/tests/static-server.mjs",
-    "consumers:check": "node tools/check-consumers.mjs"
+    "consumers:check": "node tools/check-consumers.mjs",
+    "bundle": "node tools/standalone/build-standalone.mjs",
+    "sample:dist": "node tools/standalone/build-sample.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
